@@ -1,0 +1,260 @@
+# Changelog
+
+All notable changes to ocpp-rs are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+All five crates (`ocpp-types`, `ocpp-messages`, `ocpp-transport`, `ocpp-cp`, `ocpp-conformance`) share
+one version number. Numbers like `#259` are GitHub issue or pull request numbers in
+[mobilityhub-vn/ocpp-rs](https://github.com/mobilityhub-vn/ocpp-rs).
+
+## [Unreleased]
+
+## [1.0.0] - 2026-12-04
+
+The first stable release. OCPP 1.6J and OCPP 2.0.1 are both supported. This version is distributed as a
+git tag and a GitHub Release; the crates are not published on crates.io (see [RELEASING.md](RELEASING.md)).
+
+### Added
+
+#### Framing and types (`ocpp-types`)
+
+- The OCPP-J envelope: CALL, CALLRESULT and CALLERROR frames, the full set of CALLERROR codes, and the
+  `OcppError` type with a default description for every code (#379). Inbound CALLERROR frames are
+  decoded by their message-type discriminator (#321), and a CALLERROR with an out-of-spec error code
+  still resolves the CALL it answers (#381).
+- `Display` for the three frame envelopes (#332); a caller-supplied CALL `unique_id` is used verbatim
+  (#288).
+- 1.6J enums modelled to the reference, including the `ConfigurationKey` enum with its 54 wire strings
+  (#350), the three Measurand values that were missing (#269), and the reconciled `FirmwareStatus` and
+  `MessageTrigger` member sets (#376).
+- 2.0.1 data types and enums for the whole FINAL schema set, split into enum and datatype modules
+  (#126), including the open recommendation vocabularies: `SecurityEventType` (#358), the device-model
+  component, controller and variable name catalogs (#359 to #370), and `StatusInfoReasonType` and
+  `StandardizedUnitsOfMeasureType` (#372).
+
+#### OCPP 1.6J messages (`ocpp-messages`)
+
+- All 39 1.6J messages as typed requests and responses: the 28 messages of the base specification, with
+  Smart Charging, Reservation, Local Authorization List and TriggerMessage (#8), and the 11 messages of
+  the security extension (#12). Each is round-tripped in serde and checked against its bundled schema.
+- A typed `ConfigurationValidator` for configuration keys and values.
+
+#### OCPP 2.0.1 messages (`ocpp-messages`)
+
+- All 64 2.0.1 CALL messages and their CALLRESULTs (#108 to #255), one module per message (#124), each
+  round-tripped in serde and validated against the 2.0.1 FINAL JSON schemas: provisioning, device model
+  and monitoring, authorization and local list, transactions and metering, smart charging, reservations,
+  display messages, firmware, certificates and ISO 15118, diagnostics and logging, customer information,
+  data transfer.
+
+#### Schema validation (`ocpp-messages`)
+
+- `SchemaValidator::v16j()` and `SchemaValidator::v201()`, backed by the official JSON schemas bundled in
+  the crate (78 schema files for 1.6J, 128 for 2.0.1; the 2.0.1 set is draft-06, 1.6J draft-04) (#15, #33).
+- Schema violations map to the CALLERROR code the reference uses, by the violated keyword (#38), and the
+  CALLERROR details carry the triggering message context (#313).
+
+#### Dispatcher and routing (`ocpp-messages`)
+
+- The version-generic `ActionDispatcher` with `on` and `after` handlers, a per-route validation opt-out
+  (#282), handlers that receive the CALL's `unique_id` (#317), `after` hooks that receive the handler's
+  response (#388, #393), and a distinction between `NotImplemented` and `NotSupported` for unrouted
+  actions, with the negotiated version in the cause (#276, #405). Outgoing CALLRESULTs are validated
+  before they leave the dispatcher (#335). 2.0.1 CALLs route through the same dispatcher (#259).
+
+#### Transport server and client (`ocpp-transport`)
+
+- `OcppServer`: a real WebSocket server with one task per charge point (#19), OCPP-J subprotocol
+  negotiation for `ocpp1.6` and `ocpp2.0.1` (#338), and handshake checks that reject an empty or
+  whitespace-only charge-point id (#309, #330).
+- `OcppServer::call` and typed helpers for CSMS-initiated commands: remote start and stop (#49), `Reset`
+  (#53), `GetConfiguration` and `ChangeConfiguration` (#58), `ClearCache` (#60), `TriggerMessage` (#61),
+  `GetDiagnostics` (#69), `UpdateFirmware` (#70), `ReserveNow` and `CancelReservation` (#71), charging
+  profiles and composite schedules. The call path validates the outbound CALL and the inbound CALLRESULT
+  when a validator is attached (#384).
+- `WebSocketClient` and the pending-call map that correlates a CALL with its response; a timed-out call
+  removes its own pending entry (#10, #323). The server tears down a session without evicting a newer
+  session of the same charge point (#50).
+
+#### CSMS builders and events (`ocpp-transport`)
+
+- Batteries-included CSMS builders for 1.6J and 2.0.1: `central_system_dispatcher`,
+  `central_system_server`, `central_system_service` (#40, #386, #389) and the `_v201` counterparts (#343).
+  They answer `BootNotification`, `Heartbeat` and `StatusNotification` (and `TransactionEvent` for
+  2.0.1), attach the schema validators, and leave authorization and transaction policy to you.
+- The `TransportEvent` stream for hosts that embed the CSMS: `Connected`, `Disconnected`,
+  `MessageReceived`, and, for 1.6J stations, `StatusNotification` (#47), `TransactionStarted`,
+  `TransactionStopped` (#66), `MeterValues` and `BootNotification` (#345).
+- Runnable examples `csms_cdr` (a charge detail record from a start and stop pair, #344) and
+  `csms_location` (a location and EVSE inventory from boot and status events, #348); a demo `csms`
+  example and a Dockerfile that runs it.
+
+#### Charge Point simulator, OCPP 1.6J (`ocpp-cp`)
+
+- `ChargePoint` with a connector state machine, boot with retry, heartbeat, `StatusNotification` across
+  the boot and transaction lifecycle (#28), `Authorize`, `StartTransaction` and `StopTransaction` (#21),
+  and periodic `MeterValues` during a transaction (#22).
+- An authorization cache with expiry for offline authorization (#23), and the Local Authorization List
+  with `GetLocalListVersion`, `SendLocalList`, a capacity limit and consultation during `authorize`
+  (#103, #104, #110).
+- Default handlers for the commands a CSMS sends: `Reset` (#53), `RemoteStartTransaction` and
+  `RemoteStopTransaction` (#55), `TriggerMessage` including on-demand `MeterValues` (#61, #65),
+  `UnlockConnector` (#88), reservations with automatic expiry (#71, #85), `SetChargingProfile`,
+  `ClearChargingProfile` and `GetCompositeSchedule` with recurring profiles (#94, #95), `DataTransfer`
+  routing (#102), `GetDiagnostics` and `UpdateFirmware` with their status notifications (#69, #70).
+- Fault injection for failed diagnostics uploads, firmware downloads and installations, and connector
+  unlock outcomes (#83).
+
+#### Charge Point simulator, OCPP 2.0.1 (`ocpp-cp`)
+
+The simulator speaks 2.0.1 when configured with `ChargePointConfig::for_version(OcppVersion::V201)`
+(#419, #422).
+
+- **Provisioning:** version-aware subprotocol offer and 2.0.1 `BootNotification`; `Reset` including a
+  scheduled reset once the station is idle (#427, #432, #437); `ChangeAvailability` (#435, #441);
+  `TriggerMessage` for status, firmware, log, publish-firmware and certificate-signing messages (#434,
+  #438, #586 to #588, #594); `SetNetworkProfile` (#531); `GetBaseReport` and `GetReport` answered through
+  `NotifyReport`, paged across `tbc` pages (#462, #487, #575).
+- **Device model and monitoring:** `GetVariables` and `SetVariables` (#459, #460); variable monitors
+  with `SetVariableMonitoring`, `ClearVariableMonitoring`, `SetMonitoringLevel`, `SetMonitoringBase`,
+  `GetMonitoringReport` (#498, #499, #503, #504, #495); `NotifyEvent` when a monitor trips, including on
+  a threshold-crossing `SetVariables` write, gated by the active monitoring level (#570, #576, #600).
+- **Authorization and local list:** `SendLocalList`, `GetLocalListVersion` (#488), `ClearCache` (#492).
+- **Transactions, `TxStartPoint` and `TxStopPoint`:** `TransactionEvent` for the whole lifecycle (#424,
+  #425), `RequestStartTransaction` and `RequestStopTransaction` with `remoteStartId`, `groupIdToken` and
+  an installed TxProfile (#443, #444, #451, #453, #456), `GetTransactionStatus` (#506), `CostUpdated`
+  (#510), `UnlockConnector` with an authorized-versus-stoppable policy (#447, #448, #454), charging-state
+  changes and cable-plug events (#580, #581).
+  - `TxStartPoint` `EVConnected`: plugging the cable opens the transaction, and authorization folds onto
+    it (#582, #595, #596, #598).
+  - `TxStartPoint` `PowerPathClosed`: `ChargePoint::power_path_closed(evse_id)` opens or advances the
+    transaction (#599, from PR #602).
+  - `TxStartPoint` `EnergyTransfer`: new `ChargePoint::energy_transfer_started(evse_id)` (#603).
+  - `TxStopPoint`: new `ChargePointConfig::tx_stop_points`. The default is empty, which keeps the
+    long-standing behavior that a transaction ends only through an explicit `stop_transaction`. The
+    `EVConnected` stop point acts on the new `ChargePoint::unplug_cable(evse_id)` hook and ends the
+    transaction with stopped reason `EVDisconnected` and trigger reason `EVDeparted`; the `Authorized`
+    stop point acts on `ChargePoint::deauthorize(id_tag)` and ends it with `DeAuthorized` and
+    `Deauthorized`. As OCPP 2.0.1 Part 2 requires, the transaction ends as soon as any configured stop
+    condition stops holding (#605).
+- **Smart charging:** `SetChargingProfile`, `ClearChargingProfile`, `GetChargingProfiles`,
+  `GetCompositeSchedule` (#472, #477, #479, #480); the installed TxProfile is enforced on periodic
+  metering with composite-schedule resolution, `minChargingRate` and phase conversion (#463, #466, #468,
+  #473); `TxDefaultProfile` and the station-wide ceiling purposes (#512, #515, #549, #554, #565);
+  `NotifyChargingLimit` and `ClearedChargingLimit` (#566); `NotifyEVChargingNeeds` and
+  `NotifyEVChargingSchedule`, chained into an ISO 15118 smart-charging negotiation (#568, #578).
+- **Reservations:** `ReserveNow`, `CancelReservation`, and `ReservationStatusUpdate` on expiry (#483,
+  #484, #548).
+- **Display messages:** `SetDisplayMessage`, `GetDisplayMessages`, `ClearDisplayMessage` (#507, #513,
+  #514).
+- **Firmware:** `UpdateFirmware` with its `FirmwareStatusNotification` stream, `PublishFirmware` with its
+  progress stream, and `UnpublishFirmware` (#533, #535, #539, #543, #544).
+- **Certificates and ISO 15118:** `InstallCertificate`, `GetInstalledCertificateIds`,
+  `DeleteCertificate`, `CertificateSigned` correlated to a pending `SignCertificate` request,
+  `SignCertificate`, `GetCertificateStatus`, `Get15118EVCertificate` and `SecurityEventNotification`
+  (#520, #523, #524, #525, #552, #555, #557, #560, #563).
+- **Diagnostics and logs:** `GetLog` with its `LogStatusNotification` stream (#527, #529).
+- **Customer information:** `CustomerInformation` with `NotifyCustomerInformation` (#536, #541).
+- **Data transfer:** `DataTransfer` in both directions (#478, #572).
+
+#### Conformance suite (`ocpp-conformance`)
+
+- A test suite ported from the mobilityhouse/ocpp reference tests: frame pack and unpack with
+  property-based fuzzing (#408, #412, #414), CALLERROR codes and descriptions (#267), enum wire strings
+  for 1.6J and 2.0.1 (#265, #271, #274), the 2.0.1 data types (#273 to #287), schema validation for both
+  versions (#270, #294), field wire spellings (#315), routing (#272, #395, #396, #416), validator lookup
+  (#413), the connect path and connection lifecycle (#327, #329), and `call()` error and timeout
+  semantics (#320).
+- End-to-end tests between a real `OcppServer` and a real `ChargePoint`: a full 1.6J session (#29), the
+  remote commands, reservations, smart charging, local list, firmware, diagnostics and `TriggerMessage`
+  suites, a wire-level CALLERROR test over a real socket (#401), and the 2.0.1 boot handshake and routing
+  (#422, #403).
+
+#### CI and repository
+
+- A CI pipeline of format, clippy with `-D warnings` on a pinned toolchain, tests on stable, beta and
+  nightly, coverage, documentation with `--deny warnings`, MSRV, `cargo audit` and the conformance suite
+  (#27, #591). The `docs` job is pinned to toolchain 1.99.0 like `lint` (#593).
+- A pull request template with a required "Real use case" section (#67).
+- Release documents: `README.md`, `CONTRIBUTING.md` with the supported-version matrix (#31),
+  `SECURITY.md`, `RELEASING.md`, and a README for each crate.
+
+### Changed
+
+- The workspace version is 1.0.0 and the repository URLs point at `mobilityhub-vn/ocpp-rs`.
+- `ChargePointConfig` has a new field, `tx_stop_points`. Code that builds `ChargePointConfig` with a
+  struct literal and no `..Default::default()` must add it.
+- `TransportConfig::enable_compression` is kept but has no effect: permessage-deflate is not negotiated.
+  `TransportConfig::message_buffer_size` is kept but documented as reserved: nothing reads it in 1.0, and
+  the internal queues are unbounded `mpsc` channels.
+- Every crate has `readme = "README.md"` and inherits `publish = false` from the workspace.
+- The `Dockerfile` builds and runs the demo CSMS example instead of the conformance crate.
+- Documentation of the 2.0.1 `TriggerMessage` behavior now matches the emit wiring (#590, from PR #604).
+- Documentation of `SetMonitoringBase`: the selected base is stored but inert for a station that models
+  only CSMS-installed monitors, and `HardWiredOnly` is answered `NotSupported` (#601).
+- Documentation of the JSON float limit (#411): `serde_json` may change a long-mantissa `f64` by one unit
+  in the last place across a decode and re-encode; integers and short decimals round-trip exactly; 1.6J
+  meter values are strings on the wire and unaffected; 2.0.1 `sampledValue.value` is a JSON number.
+  `arbitrary_precision` is deliberately not enabled.
+
+### Removed
+
+- Scaffolding that described things that were never built: `docker-compose.yml` (Postgres, Redis, an HTTP
+  API and metrics), `config/default.toml`, `scripts/db/init.sql`, and
+  `docs/interactive-connector-actions.md` (it documented an `ocpp-cli` binary removed in #6).
+- All Cargo features. None of them gated any code: `ocpp16j`, `ocpp201` and `all-versions` on
+  `ocpp-types` and `ocpp-messages`, and `client`, `server`, `tls` and `compression` on `ocpp-transport`.
+  1.0 has no Cargo features; remove them from any `features = [...]` list or `default-features = false`
+  that names them. Both OCPP versions, the client and the server are always compiled.
+
+### Fixed
+
+Notable fixes made on the way to 1.0.0:
+
+- Schema validation accepts one-decimal charging limits under `multipleOf: 0.1` (#18).
+- A reconnecting charge point is no longer evicted by the teardown of its previous session (#50).
+- The two spec-defined CALLERROR codes the enum was missing now parse (#261).
+- `SetChargingProfile` with purpose `TxProfile` is refused when no transaction is active on the connector
+  (#123).
+- A pending CSMS-initiated CALL is resolved at once by an inbound CALLERROR that carries an out-of-spec
+  error code, instead of waiting for the timeout (#381).
+- The `GetLog` response status is typed `LogStatus` (#307).
+- Whitespace-only charge-point ids are rejected in the live handshake, not only in the pure parser (#330).
+- Clippy 1.99.0 no longer fails the lint job on code generated by `#[async_trait]` (#591).
+
+### Known limitations
+
+The full list, with reasons, is in the [README](README.md#known-limitations). In short:
+
+- The server has no TLS termination and no HTTP Basic Auth; use a reverse proxy for OCPP security
+  profiles 1 to 3.
+- No persistence, metrics endpoint or HTTP API; the host consumes `TransportEvent`s. The server has no
+  rate limiting or graceful drain, and the simulator does not reconnect on its own.
+- 2.0.1 `TxStartPoint` `DataSigned` and `ParkingBayOccupancy`, and `TxStopPoint` `PowerPathClosed`,
+  `EnergyTransfer`, `DataSigned` and `ParkingBayOccupancy`, are accepted in configuration but not acted
+  on.
+- The simulator maps `evseId` to `connectorId` one to one with one connector per EVSE.
+- Typed `TransportEvent`s for boot, status, meter values and transactions exist for 1.6J stations only.
+- OCPP 2.0, OCPP 2.1 and SOAP are not supported.
+
+### Notes for downstream copies
+
+The mobility-hub monorepo vendors `ocpp-types` and parts of `ocpp-messages` through its
+`scripts/sync-ocpp-rs.sh`. The files it copies are `crates/ocpp-types/src/{lib,common,error,message,v16j}.rs`
+and `crates/ocpp-messages/src/{v16j,validation}.rs`. Changes in those files that a copy will see when it
+syncs to 1.0.0, from the history of those paths:
+
+- 1.6J types and messages: the `GetLog` response status type changed to `LogStatus` (#307); the
+  `ConfigurationKey` enum was added (#350); three Measurand values were added (#269); the `FirmwareStatus`
+  and `MessageTrigger` members were reconciled (#376).
+- Envelope and errors: the two missing CALLERROR codes (#261), decoding by message-type discriminator
+  (#321), default descriptions for error codes (#379), `Display` for the frame envelopes (#332),
+  caller-supplied CALL `unique_id` (#288).
+- `ocpp-types/src/lib.rs` now declares `pub mod v201;`, which the sync script strips.
+
+To list every commit that touched the copied paths since the last sync, run
+`git log --oneline <last-synced-commit>..v1.0.0 -- crates/ocpp-types/src crates/ocpp-messages/src/v16j.rs crates/ocpp-messages/src/validation.rs`.
+
+[Unreleased]: https://github.com/mobilityhub-vn/ocpp-rs/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/mobilityhub-vn/ocpp-rs/releases/tag/v1.0.0
