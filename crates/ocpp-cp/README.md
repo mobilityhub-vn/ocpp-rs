@@ -11,16 +11,36 @@ CSMS in development and CI. It is not meant to run on real charging hardware.
   `ChargePointEvent`s.
 - **`ChargePointConfig`**: identity (`charge_point_id`, `central_system_url`, `vendor_info`),
   `connector_count`, intervals, `validate_payloads` (default on), fault injection for diagnostics, log,
-  firmware and unlock outcomes, `tx_start_points` and `tx_stop_points` (2.0.1). `for_version(OcppVersion::V201)`
-  gives a default config that offers the `ocpp2.0.1` subprotocol. The simulator connects to
+  firmware and unlock outcomes, `tx_start_points` and `tx_stop_points` (2.0.1; they seed the device-model
+  variables `TxCtrlr.TxStartPoint` and `TxCtrlr.TxStopPoint`, and `new` refuses a list that names
+  `DataSigned`). `for_version(OcppVersion::V201)` gives a default config that offers the `ocpp2.0.1`
+  subprotocol. The simulator connects to
   `<central_system_url>/ocpp/<charge_point_id>`.
 - **Driving a session**: `authorize(id_tag)`, `start_transaction(connector, id_tag, meter_start)`,
   `stop_transaction(transaction_id, meter_stop, reason)`, `plug_in` / `plug_out`, `set_fault` / `clear_fault`.
-  On a 2.0.1 station these send `TransactionEvent` messages.
+  On a 2.0.1 station `authorize` sends the 2.0.1 `Authorize` (the tag as an `ISO14443` `idToken`) and answers
+  in the 1.6J `IdTagInfo` shape (`NoCredit`, `NotAllowedTypeEVSE`, `NotAtThisLocation`, `NotAtThisTime` and
+  `Unknown` become `Invalid`); `authorize_v201(id_token)` returns the full 2.0.1 answer. The transaction
+  calls send `TransactionEvent` messages.
 - **2.0.1 hooks**: `plug_in_cable(evse_id)`, `power_path_closed(evse_id)`, `energy_transfer_started(evse_id)`,
-  `unplug_cable(evse_id)` and `deauthorize(id_tag)` model the physical and authorization events that start
-  and stop a transaction under the configured `TxStartPoint` and `TxStopPoint`. Further `request_*` methods
-  originate CP-initiated messages (certificates, charging needs, security events, `DataTransfer`).
+  `ev_detected(evse_id)`, `unplug_cable(evse_id)`, `ev_departed(evse_id)`, `energy_transfer_stopped(evse_id,
+  suspended_by_ev)`, `power_path_opened(evse_id)`, `transition_charging_state(evse_id, state)` and
+  `deauthorize(id_tag)` model the physical and authorization events that start and stop a transaction
+  under the configured `TxStartPoint` and `TxStopPoint`. The hooks that move the charging state return a
+  `ChargingStateChangeOutcome` (`Emitted`, `Redundant`, `NoTransaction`, `Opened` or `Ended`); the hooks that
+  only end a transaction return a `TxStopPointOutcome`. `tx_start_points()` and `tx_stop_points()` read the
+  sets in force. Further `request_*` methods originate CP-initiated messages (certificates, charging needs,
+  security events, `DataTransfer`).
+- **Start and stop points**: every `TxStartStopPointEnumType` member but `DataSigned` is acted on.
+  `Authorized`, `EVConnected`, `PowerPathClosed`, `EnergyTransfer` and `ParkingBayOccupancy` open a
+  transaction; `Authorized`, `EVConnected`, `ParkingBayOccupancy`, `EnergyTransfer` and `PowerPathClosed`
+  end one. The power path is closed in the charging states `Charging` and `SuspendedEV`, and energy flows
+  only in `Charging`; an `EnergyTransfer` stop point ends the transaction when the state leaves `Charging`,
+  a `PowerPathClosed` one when the power path opens (`EVConnected` or `SuspendedEVSE`), with
+  `triggerReason = ChargingStateChanged` and `stoppedReason` `StoppedByEV` for a move to `SuspendedEV` and
+  `Local` otherwise. The sets live in the device model as `TxCtrlr.TxStartPoint` and `TxCtrlr.TxStopPoint`
+  (`MemberList`, read-write): a CSMS reads and changes them with `GetVariables` and `SetVariables`
+  (`DataSigned` and unknown members are `Rejected`), and they appear in `GetBaseReport` and `GetReport`.
 - **Handled CSMS commands**: for 1.6J the core, reservation, smart charging, local list, firmware,
   diagnostics and trigger commands; for 2.0.1 the handlers listed in the [CHANGELOG](../../CHANGELOG.md).
 - **Modules**: `auth_cache`, `local_list`, `charging_profiles`, `composite`, `connector`, `state_machine`,
@@ -59,8 +79,12 @@ Example: `cargo run -p ocpp-cp --example charge_point -- --url ws://127.0.0.1:90
 - One connector per EVSE: `evseId` equals `connectorId`.
 - No automatic reconnect: `auto_reconnect`, `connection_retry_interval` and `max_connection_retries` exist in
   the config but are not read in 1.0. Call `connect()` again.
-- `DataSigned` and `ParkingBayOccupancy` start points, and the `PowerPathClosed`, `EnergyTransfer`,
-  `DataSigned` and `ParkingBayOccupancy` stop points, are accepted but not acted on.
+- `DataSigned` cannot be modelled (the simulator has no signed meter value): `ChargePoint::new` refuses a
+  `tx_start_points` or `tx_stop_points` list that names it, and `SetVariables` answers `Rejected`.
+- The `EnergyTransfer` and `PowerPathClosed` stop points end a transaction on the change of charging state
+  that the driver injects (`energy_transfer_stopped`, `power_path_opened`, `transition_charging_state`,
+  `plug_in_cable`); the simulator has no EV or contactor of its own that changes state. The periodic
+  `Updated` sample still reports `chargingState = Charging` whatever the injected state.
 - `SetMonitoringBase` is stored but changes nothing; `HardWiredOnly` is answered `NotSupported`.
 
 Back to the [ocpp-rs README](../../README.md). MIT licensed.

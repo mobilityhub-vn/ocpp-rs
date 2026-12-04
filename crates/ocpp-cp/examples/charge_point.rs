@@ -1,6 +1,6 @@
 //! Run the Charge Point simulator against a CSMS for one short charging session.
 //!
-//! Connects to `<url>/ocpp/<id>`, boots, (on 1.6J) authorizes the tag, starts a
+//! Connects to `<url>/ocpp/<id>`, boots, authorizes the tag, starts a
 //! transaction on connector 1, lets it run, stops it with a simulated energy
 //! reading, and disconnects. Periodic meter values go out every 5 seconds while
 //! the transaction runs (`MeterValues` on 1.6J, `TransactionEvent(Updated)` on
@@ -93,15 +93,15 @@ async fn main() -> Result<()> {
         .context("could not connect and boot; is a CSMS listening for this OCPP version?")?;
     println!("booted");
 
-    // 1.6J authorizes the tag with `Authorize` before starting; on 2.0.1 the
-    // token rides the `TransactionEvent(Started)` and the CSMS answers it there.
-    if args.version == OcppVersion::V16J {
-        let info = cp.authorize(&args.tag).await?;
-        println!("authorize {}: {:?}", args.tag, info.status);
-        if info.status != AuthorizationStatus::Accepted {
-            cp.disconnect().await?;
-            bail!("tag {} was not accepted", args.tag);
-        }
+    // Authorize the tag before starting. `authorize` sends the 1.6J `Authorize` on a
+    // 1.6J station and the 2.0.1 `Authorize` (the tag as an `idToken`) on a 2.0.1 one,
+    // and answers in the 1.6J `IdTagInfo` shape on both; `authorize_v201` is the call
+    // for the full 2.0.1 answer.
+    let info = cp.authorize(&args.tag).await?;
+    println!("authorize {}: {:?}", args.tag, info.status);
+    if info.status != AuthorizationStatus::Accepted {
+        cp.disconnect().await?;
+        bail!("tag {} was not accepted", args.tag);
     }
 
     let connector = ConnectorId::new(1)?;

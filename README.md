@@ -200,13 +200,19 @@ What it does not do is listed next.
   key to map a `connection_id` to a station), not a network address.
 - **Fixed connect path.** The server route is `/ocpp/<charge-point-id>`; a reverse proxy has to map to
   that path.
-- **2.0.1 transaction start and stop points.** `ChargePointConfig::tx_start_points` acts on
-  `Authorized`, `EVConnected`, `PowerPathClosed` and `EnergyTransfer`. `DataSigned` and
-  `ParkingBayOccupancy` are accepted in the configuration but not acted on.
-  `ChargePointConfig::tx_stop_points` acts on `EVConnected` and `Authorized`; `PowerPathClosed`,
-  `EnergyTransfer`, `DataSigned` and `ParkingBayOccupancy` are accepted but not acted on. The default
-  stop set is empty: a transaction ends only through an explicit `stop_transaction` (or a command that
-  calls it).
+- **2.0.1 transaction start and stop points.** The simulator acts on every `TxStartPoint` and `TxStopPoint`
+  member except `DataSigned`, which it cannot model (it has no signed meter value to react to):
+  `ChargePoint::new` returns a configuration error for a `tx_start_points` or `tx_stop_points` list that
+  names it, and `SetVariables` answers `Rejected`. The sets live in the device model as `TxCtrlr.TxStartPoint`
+  and `TxCtrlr.TxStopPoint` (read-write `MemberList`s): the configuration seeds them, and a CSMS reads and
+  changes them with `GetVariables` and `SetVariables`. There is no EV, contactor or parking sensor, so the
+  events that start and end a transaction are injected by the driver (`plug_in_cable`, `unplug_cable`,
+  `power_path_closed`, `power_path_opened`, `energy_transfer_started`, `energy_transfer_stopped`,
+  `ev_detected`, `ev_departed`, `transition_charging_state`, `deauthorize`). The `EnergyTransfer` and
+  `PowerPathClosed` stop points act on the charging state: the power path is closed in `Charging` and
+  `SuspendedEV`, energy flows in `Charging`, and the transaction ends when a change of state ends the
+  condition. The default start set is `[Authorized]` and the default stop set is empty: a transaction ends
+  only through an explicit `stop_transaction` (or a command that calls it).
 - **2.0.1 monitoring base.** `SetMonitoringBase` stores the selected base, but the simulator models only
   monitors installed by the CSMS, so the stored base changes nothing. `HardWiredOnly` is answered
   `NotSupported`.
@@ -270,7 +276,7 @@ CI also runs the whole workspace (`cargo test --workspace --all-features`); see
   - [x] **Diagnostics and logging**: GetLog, LogStatusNotification
   - [x] **Customer information**: CustomerInformation, NotifyCustomerInformation
 
-  Wiring: 2.0.1 CALLs go through the version-generic dispatcher against `SchemaValidator::v201()` (#259); the CSMS handshake negotiates `ocpp2.0.1` (#338); a batteries-included 2.0.1 CSMS builder exists (#343); the simulator speaks 2.0.1 (#256, M7 slices in #419 to #600). Completed in 1.0.0: the `PowerPathClosed` and `EnergyTransfer` start points and the `tx_stop_points` configuration.
+  Wiring: 2.0.1 CALLs go through the version-generic dispatcher against `SchemaValidator::v201()` (#259); the CSMS handshake negotiates `ocpp2.0.1` (#338); a batteries-included 2.0.1 CSMS builder exists (#343); the simulator speaks 2.0.1 (#256, M7 slices in #419 to #600). Completed in 1.0.0: every `TxStartPoint` and `TxStopPoint` member the simulator can model (all but `DataSigned`, which it refuses), the `TxCtrlr.TxStartPoint` and `TxCtrlr.TxStopPoint` device-model variables, and the 2.0.1 `Authorize` from `ChargePoint::authorize` (with `authorize_v201` for the full answer).
 - [x] **M8**: Conformance and docs. The conformance suite, the supported-version matrix (this README and [CONTRIBUTING.md](CONTRIBUTING.md)), runnable examples, a Dockerfile for the demo CSMS, and the release documents.
 
 ## Minimum supported Rust version
