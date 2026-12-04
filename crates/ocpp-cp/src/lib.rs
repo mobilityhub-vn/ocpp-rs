@@ -6,6 +6,13 @@
 //! - Status notifications and meter values
 //! - WebSocket connection to Central System
 //! - Real-world charging scenarios simulation
+//! - The OCPP 1.6J **Security extension** (security whitepaper edition 2):
+//!   certificate management (`CertificateSigned`, `InstallCertificate`,
+//!   `GetInstalledCertificateIds`, `DeleteCertificate`, `SignCertificate`),
+//!   `ExtendedTriggerMessage`, log upload (`GetLog` /
+//!   `LogStatusNotification`), secure firmware update (`SignedUpdateFirmware` /
+//!   `SignedFirmwareStatusNotification`) and `SecurityEventNotification`; see
+//!   [`v16j_security`]
 
 pub mod auth_cache;
 pub mod charging_profiles;
@@ -18,6 +25,10 @@ pub mod message_handler;
 pub mod meter_sampler;
 pub mod state_machine;
 pub mod transaction;
+pub mod v16j_certificates;
+pub mod v16j_log_upload;
+pub mod v16j_security;
+pub mod v16j_signed_firmware;
 pub mod v201_certificate_store;
 pub mod v201_charging_profiles;
 pub mod v201_command;
@@ -1029,6 +1040,13 @@ enum RemoteCommand {
     /// `FirmwareStatusNotification(Downloading)` → `Downloaded` → `Installing`
     /// → `Installed`.
     UpdateFirmware,
+    /// Run a deferred OCPP 1.6J Security-extension side effect: the stream behind
+    /// an `Accepted` `GetLog` or `SignedUpdateFirmware`, the message an
+    /// `ExtendedTriggerMessage` asked for, or a `SecurityEventNotification`
+    /// (security whitepaper edition 2; see [`v16j_security`]). Queued off the
+    /// inbound-CALL path for the same reason as every other side effect: the
+    /// outbound CALLs must not re-enter the receive loop mid-dispatch.
+    V16jSecurity(v16j_security::SecurityCommand),
     /// Emit a `StatusNotification` CALL for a connector whose status changed as
     /// a local side effect of an inbound command — currently the `Reserved` /
     /// `Available` transitions behind an `Accepted` `ReserveNow` /
@@ -1089,10 +1107,12 @@ struct PendingAvailability {
 /// diagnostics-upload status from `GetDiagnostics`), and
 /// `FirmwareStatusNotification` (the CP tracks a firmware-update status from
 /// `UpdateFirmware`) are wired. The two `ExtendedTriggerMessage`-only triggers
-/// (`LogStatusNotification`, `SignChargePointCertificate`) are recognized but
-/// unimplemented by the simulator, so they report `NotImplemented`. The
-/// `matches!` gate means any future variant likewise defaults to
-/// `NotImplemented` until it grows a state machine.
+/// (`LogStatusNotification`, `SignChargePointCertificate`) are not valid in a
+/// plain `TriggerMessage` (the 1.6 schema does not list them), so they report
+/// `NotImplemented` here; the simulator implements them — with the other
+/// Security-extension triggers — behind `ExtendedTriggerMessage`
+/// ([`v16j_security`]). The `matches!` gate means any future variant likewise
+/// defaults to `NotImplemented` until it grows a state machine.
 fn trigger_message_supported(message: &MessageTrigger) -> bool {
     matches!(
         message,
@@ -1517,9 +1537,11 @@ pub struct ChargePoint {
     /// when the CSMS accepts the CSR, and correlated/cleared by the inbound
     /// `CertificateSigned` handler when the CA-signed chain is accepted — the
     /// marker that lets the delivery recognize itself as *this* request's answer
-    /// (solicited) versus an unsolicited chain. Idle on the 1.6J path (the
-    /// CP-initiated `SignCertificate` hook is V201-only). See
-    /// [`V201PendingCsrStore`].
+    /// (solicited) versus an unsolicited chain. Shared by both protocol versions:
+    /// [`request_sign_certificate`](Self::request_sign_certificate) (2.0.1) and
+    /// [`sign_certificate`](Self::sign_certificate) (1.6J Security extension)
+    /// record into it, each version's own `CertificateSigned` handler clears it.
+    /// See [`V201PendingCsrStore`].
     v201_pending_csr: Arc<V201PendingCsrStore>,
     /// Latest running total cost the CSMS has pushed per transaction id via the
     /// 2.0.1 `CostUpdated` message (Issue #502), keyed by the wire
@@ -1593,6 +1615,11 @@ pub struct ChargePoint {
     /// `TriggerMessage(FirmwareStatusNotification)` to report the latest status
     /// without re-running the update.
     firmware_status: Arc<RwLock<FirmwareStatus>>,
+    /// State of the OCPP 1.6J Security extension (security whitepaper edition 2):
+    /// the installed root certificates and the Charge Point certificate, the
+    /// in-flight `GetLog` upload and `SignedUpdateFirmware` rollout, and the
+    /// security log. Idle on a 2.0.1 charge point. See [`v16j_security`].
+    v16j_security: Arc<v16j_security::V16jSecurityState>,
     /// Installed Smart Charging profiles (OCPP 1.6J §5.16 / §5.2). Shared with
     /// the default `SetChargingProfile` / `ClearChargingProfile` handlers, which
     /// install and clear profiles per the spec's stacking rules. Read by the
@@ -1844,6 +1871,25 @@ impl ChargePoint {
             pending_v201_reset.clone(),
             pending_v201_availability.clone(),
         );
+        // OCPP 1.6J Security extension (security whitepaper edition 2): the seven
+        // CSMS-to-CP handlers. 2.0.1 has its own handlers for the actions the two
+        // protocols share, and none for `ExtendedTriggerMessage` /
+        // `SignedUpdateFirmware`, so these are registered for 1.6J only.
+        let v16j_security = Arc::new(v16j_security::V16jSecurityState::new(
+            &config.central_system_url,
+        ));
+        if config.protocol_version == OcppVersion::V16J {
+            v16j_security::register_handlers(
+                &mut dispatcher,
+                &v16j_security::SecurityEnv {
+                    state: v16j_security.clone(),
+                    command_sender: command_sender.clone(),
+                    config_store: config_store.clone(),
+                    pending_csr: v201_pending_csr.clone(),
+                    connector_count: config.connector_count,
+                },
+            );
+        }
         if let Some(v) = &validator {
             dispatcher = dispatcher.with_validator(v.clone());
         }
@@ -1889,6 +1935,7 @@ impl ChargePoint {
             command_consumer: Arc::new(RwLock::new(None)),
             diagnostics_status: Arc::new(RwLock::new(DiagnosticsStatus::Idle)),
             firmware_status: Arc::new(RwLock::new(FirmwareStatus::Idle)),
+            v16j_security,
             charging_profiles,
             data_transfer,
             local_list,
@@ -5672,6 +5719,10 @@ impl ChargePoint {
             handle.abort();
         }
 
+        // Cancel the timer of a postponed secure firmware rollout (1.6J
+        // Security extension).
+        self.abort_v16j_security_tasks().await;
+
         // Disconnect from central system
         self.disconnect().await?;
 
@@ -5837,6 +5888,9 @@ impl ChargePoint {
                         }
                         RemoteCommand::UpdateFirmware => {
                             cp.run_firmware_update().await;
+                        }
+                        RemoteCommand::V16jSecurity(command) => {
+                            cp.run_v16j_security_command(command).await;
                         }
                         RemoteCommand::EmitConnectorStatus {
                             connector_id,
@@ -6783,10 +6837,11 @@ impl ChargePoint {
     /// operator (or a test) can confirm a `SignCertificate` the CSMS answered
     /// `Accepted` was recorded as outstanding — and that the paired, accepted
     /// `CertificateSigned` delivery later cleared it (correlated as *solicited*),
-    /// returning the station to idle. Always `None` on the 1.6J path (which has no
-    /// CP-initiated `SignCertificate` hook), whenever the station has originated no
-    /// CSR, after a `Rejected` request (which records nothing), and once an
-    /// accepted `CertificateSigned` has correlated and cleared the marker.
+    /// returning the station to idle. `None` whenever the station has originated no
+    /// CSR (via [`request_sign_certificate`](Self::request_sign_certificate) on
+    /// 2.0.1 or [`sign_certificate`](Self::sign_certificate) on 1.6J), after a
+    /// `Rejected` request (which records nothing), and once an accepted
+    /// `CertificateSigned` has correlated and cleared the marker.
     pub async fn pending_csr(&self) -> Option<v201_pending_csr::PendingCsr> {
         self.v201_pending_csr.pending().await
     }
@@ -9747,11 +9802,12 @@ impl ChargePoint {
             }
             other @ (MessageTrigger::LogStatusNotification
             | MessageTrigger::SignChargePointCertificate) => {
-                // ExtendedTriggerMessage-only Security-extension triggers. The
-                // simulator has no LogStatusNotification / SignCertificate state
-                // machine, so `trigger_message_supported` reports them
-                // unsupported and they never reach here in normal flow; this arm
-                // keeps the match exhaustive and aligned with the gate.
+                // ExtendedTriggerMessage-only Security-extension triggers. A plain
+                // `TriggerMessage` cannot carry them, so `trigger_message_supported`
+                // reports them unsupported and they never reach here; the
+                // `ExtendedTriggerMessage` handler serves them through
+                // `v16j_security` instead. This arm keeps the match exhaustive and
+                // aligned with the gate.
                 warn!("TriggerMessage({other:?}): not implemented by the simulator");
             }
         }
