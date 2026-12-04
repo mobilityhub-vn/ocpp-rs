@@ -165,14 +165,15 @@ async fn client_recv_loop_recovers_out_of_spec_call_error_over_the_wire() {
     let addr = listener.local_addr().expect("CSMS local addr");
     let csms = tokio::spawn(raw_csms(listener));
 
-    let cp = ChargePoint::new(ChargePointConfig {
-        charge_point_id: "CP_WIRE_CLIENT".to_string(),
-        central_system_url: format!("ws://{addr}"),
+    let cp = ChargePoint::new({
+        let mut cfg = ChargePointConfig::default();
+        cfg.charge_point_id = "CP_WIRE_CLIENT".to_string();
+        cfg.central_system_url = format!("ws://{addr}");
         // One physical connector → boot announces connector 0 + 1 only.
-        connector_count: 1,
+        cfg.connector_count = 1;
         // No reconnect storm racing the assertion.
-        auto_reconnect: false,
-        ..ChargePointConfig::default()
+        cfg.auto_reconnect = false;
+        cfg
     })
     .expect("build charge point");
 

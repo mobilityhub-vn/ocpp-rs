@@ -4,6 +4,7 @@ use thiserror::Error;
 
 /// Main error type for OCPP operations
 #[derive(Error, Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum OcppError {
     /// Invalid message type identifier
     #[error("Invalid message type: {0}")]
@@ -125,6 +126,7 @@ pub enum OcppError {
 /// `SchemaValidator` collapses the rich `jsonschema` error set down to one of
 /// these so the CALLERROR layer can pick a faithful error code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SchemaKeyword {
     /// `type` — wrong JSON type (e.g. string where an integer is expected).
     Type,
@@ -214,6 +216,7 @@ impl From<&crate::message::CallErrorMessage> for OcppError {
 /// OCPP Call Error codes as defined in the specification
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[non_exhaustive]
 pub enum CallErrorCode {
     /// Requested Action is not known by receiver
     NotImplemented,

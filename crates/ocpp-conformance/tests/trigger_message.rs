@@ -106,15 +106,16 @@ async fn start_csms(dispatcher: ActionDispatcher) -> (OcppServer, SocketAddr) {
 }
 
 fn cp_config(addr: SocketAddr, id: &str) -> ChargePointConfig {
-    ChargePointConfig {
-        charge_point_id: id.to_string(),
-        central_system_url: format!("ws://{addr}"),
-        connector_count: 1,
+    {
+        let mut cfg = ChargePointConfig::default();
+        cfg.charge_point_id = id.to_string();
+        cfg.central_system_url = format!("ws://{addr}");
+        cfg.connector_count = 1;
         // No background reconnect storm racing the assertions.
-        auto_reconnect: false,
+        cfg.auto_reconnect = false;
         // Keep the meter sampler quiet so it doesn't interleave with the asserts.
-        meter_values_interval: 3600,
-        ..ChargePointConfig::default()
+        cfg.meter_values_interval = 3600;
+        cfg
     }
 }
 

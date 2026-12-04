@@ -87,12 +87,13 @@ async fn start_csms(dispatcher: ocpp_messages::ActionDispatcher) -> (OcppServer,
 }
 
 fn cp_config(addr: SocketAddr, id: &str) -> ChargePointConfig {
-    ChargePointConfig {
-        charge_point_id: id.to_string(),
-        central_system_url: format!("ws://{addr}"),
+    {
+        let mut cfg = ChargePointConfig::default();
+        cfg.charge_point_id = id.to_string();
+        cfg.central_system_url = format!("ws://{addr}");
         // Keep the test deterministic: no background reconnect storm.
-        auto_reconnect: false,
-        ..ChargePointConfig::default()
+        cfg.auto_reconnect = false;
+        cfg
     }
 }
 
@@ -121,16 +122,19 @@ async fn charge_point_boots_against_default_central_system() {
 async fn charge_point_boot_rejected_when_csms_configured_to_reject() {
     // A CSMS that always Rejects, with a short retry interval so the CP's
     // bounded retry loop gives up quickly instead of sleeping for the default.
-    let dispatcher = central_system_dispatcher_with(CentralSystemConfig {
-        boot_interval: 1,
-        registration_status: RegistrationStatus::Rejected,
+    let dispatcher = central_system_dispatcher_with({
+        let mut cfg = CentralSystemConfig::default();
+        cfg.boot_interval = 1;
+        cfg.registration_status = RegistrationStatus::Rejected;
+        cfg
     });
     let (mut server, addr) = start_csms(dispatcher).await;
 
     // max_boot_retries: 0 -> a single attempt, no waiting between retries.
-    let config = ChargePointConfig {
-        max_boot_retries: 0,
-        ..cp_config(addr, "CP_BOOT_REJECT")
+    let config = {
+        let mut cfg = cp_config(addr, "CP_BOOT_REJECT");
+        cfg.max_boot_retries = 0;
+        cfg
     };
     let cp = ChargePoint::new(config).expect("build charge point");
 
@@ -186,11 +190,12 @@ async fn start_v201_csms(
 /// speaks the 2.0.1 runtime), with background reconnect disabled to keep the
 /// test deterministic.
 fn v201_cp_config(addr: SocketAddr, id: &str) -> ChargePointConfig {
-    ChargePointConfig {
-        charge_point_id: id.to_string(),
-        central_system_url: format!("ws://{addr}"),
-        auto_reconnect: false,
-        ..ChargePointConfig::for_version(OcppVersion::V201)
+    {
+        let mut cfg = ChargePointConfig::for_version(OcppVersion::V201);
+        cfg.charge_point_id = id.to_string();
+        cfg.central_system_url = format!("ws://{addr}");
+        cfg.auto_reconnect = false;
+        cfg
     }
 }
 
@@ -656,9 +661,10 @@ async fn v201_charging_session_emits_transaction_events_in_order() {
 
     // A 1s meter interval so the periodic `Updated` sampler ticks promptly; the
     // test waits on the recorded log rather than sleeping a fixed duration.
-    let config = ChargePointConfig {
-        meter_values_interval: 1,
-        ..v201_cp_config(addr, "CP201_TXN")
+    let config = {
+        let mut cfg = v201_cp_config(addr, "CP201_TXN");
+        cfg.meter_values_interval = 1;
+        cfg
     };
     let cp = ChargePoint::new(config).expect("build v201 charge point");
     cp.connect().await.expect("v201 connect + boot sequence");
@@ -1181,9 +1187,10 @@ async fn v201_change_availability_mid_transaction_is_scheduled_and_applied_on_st
 
     // A long meter interval so the periodic sampler does not tick during the test
     // (its TransactionEvents are irrelevant to the status log either way).
-    let config = ChargePointConfig {
-        meter_values_interval: 3600,
-        ..v201_cp_config(addr, "CP201_AVAIL_SCHED")
+    let config = {
+        let mut cfg = v201_cp_config(addr, "CP201_AVAIL_SCHED");
+        cfg.meter_values_interval = 3600;
+        cfg
     };
     let cp = ChargePoint::new(config).expect("build v201 charge point");
     cp.connect().await.expect("v201 connect + boot sequence");
@@ -1354,9 +1361,10 @@ async fn v201_request_start_transaction_accepted_starts_a_transaction() {
 
     // A long meter interval so the only event we assert on is the Started one the
     // remote start produces (the periodic Updated sampler stays quiet).
-    let config = ChargePointConfig {
-        meter_values_interval: 3600,
-        ..v201_cp_config(addr, "CP201_REQSTART")
+    let config = {
+        let mut cfg = v201_cp_config(addr, "CP201_REQSTART");
+        cfg.meter_values_interval = 3600;
+        cfg
     };
     let cp = ChargePoint::new(config).expect("build v201 charge point");
     cp.connect().await.expect("v201 connect + boot sequence");
@@ -1408,9 +1416,10 @@ async fn v201_request_start_transaction_accepted_starts_a_transaction() {
 async fn v201_request_start_transaction_missing_evse_id_defaults_to_evse_1() {
     let (mut server, addr, log) = start_v201_csms_recording_txns().await;
 
-    let config = ChargePointConfig {
-        meter_values_interval: 3600,
-        ..v201_cp_config(addr, "CP201_REQSTART_DEFAULT")
+    let config = {
+        let mut cfg = v201_cp_config(addr, "CP201_REQSTART_DEFAULT");
+        cfg.meter_values_interval = 3600;
+        cfg
     };
     let cp = ChargePoint::new(config).expect("build v201 charge point");
     cp.connect().await.expect("v201 connect + boot sequence");
@@ -1460,9 +1469,10 @@ async fn v201_request_start_transaction_missing_evse_id_defaults_to_evse_1() {
 async fn v201_request_start_transaction_for_a_busy_evse_is_rejected() {
     let (mut server, addr, log) = start_v201_csms_recording_txns().await;
 
-    let config = ChargePointConfig {
-        meter_values_interval: 3600,
-        ..v201_cp_config(addr, "CP201_REQSTART_BUSY")
+    let config = {
+        let mut cfg = v201_cp_config(addr, "CP201_REQSTART_BUSY");
+        cfg.meter_values_interval = 3600;
+        cfg
     };
     let cp = ChargePoint::new(config).expect("build v201 charge point");
     cp.connect().await.expect("v201 connect + boot sequence");
@@ -1575,9 +1585,10 @@ fn v201_unlock_cp_config(
     id: &str,
     outcome: UnlockConnectorOutcome,
 ) -> ChargePointConfig {
-    ChargePointConfig {
-        unlock_connector_outcome: outcome,
-        ..v201_cp_config(addr, id)
+    {
+        let mut cfg = v201_cp_config(addr, id);
+        cfg.unlock_connector_outcome = outcome;
+        cfg
     }
 }
 
@@ -1655,9 +1666,10 @@ async fn v201_unlock_connector_with_a_live_transaction_is_refused_and_does_not_s
 
     // A long meter interval so the only events on the log are the ones the test
     // drives — no periodic `Updated` noise, and crucially no spurious `Ended`.
-    let config = ChargePointConfig {
-        meter_values_interval: 3600,
-        ..v201_cp_config(addr, "CP201_UNLOCK_BUSY")
+    let config = {
+        let mut cfg = v201_cp_config(addr, "CP201_UNLOCK_BUSY");
+        cfg.meter_values_interval = 3600;
+        cfg
     };
     let cp = ChargePoint::new(config).expect("build v201 charge point");
     cp.connect().await.expect("v201 connect + boot sequence");
@@ -1723,9 +1735,10 @@ async fn v201_unlock_connector_stops_a_deauthorized_transaction_then_unlocks() {
 
     // A long meter interval so the only `Ended` on the log is the unlock-triggered
     // stop — no periodic `Updated`/`Ended` noise to race the assertion.
-    let config = ChargePointConfig {
-        meter_values_interval: 3600,
-        ..v201_cp_config(addr, "CP201_UNLOCK_DEAUTH")
+    let config = {
+        let mut cfg = v201_cp_config(addr, "CP201_UNLOCK_DEAUTH");
+        cfg.meter_values_interval = 3600;
+        cfg
     };
     let cp = ChargePoint::new(config).expect("build v201 charge point");
     cp.connect().await.expect("v201 connect + boot sequence");
@@ -1896,9 +1909,10 @@ fn charging_profile(purpose: ChargingProfilePurposeEnumType) -> ChargingProfileT
 async fn v201_request_start_transaction_carries_remote_start_id_to_the_started_event() {
     let (mut server, addr, log) = start_v201_csms_recording_txns().await;
 
-    let config = ChargePointConfig {
-        meter_values_interval: 3600,
-        ..v201_cp_config(addr, "CP201_REQSTART_CORRELATE")
+    let config = {
+        let mut cfg = v201_cp_config(addr, "CP201_REQSTART_CORRELATE");
+        cfg.meter_values_interval = 3600;
+        cfg
     };
     let cp = ChargePoint::new(config).expect("build v201 charge point");
     cp.connect().await.expect("v201 connect + boot sequence");
@@ -1946,9 +1960,10 @@ async fn v201_request_start_transaction_carries_remote_start_id_to_the_started_e
 async fn v201_request_start_transaction_with_a_valid_txprofile_is_accepted() {
     let (mut server, addr, log) = start_v201_csms_recording_txns().await;
 
-    let config = ChargePointConfig {
-        meter_values_interval: 3600,
-        ..v201_cp_config(addr, "CP201_REQSTART_TXPROFILE")
+    let config = {
+        let mut cfg = v201_cp_config(addr, "CP201_REQSTART_TXPROFILE");
+        cfg.meter_values_interval = 3600;
+        cfg
     };
     let cp = ChargePoint::new(config).expect("build v201 charge point");
     cp.connect().await.expect("v201 connect + boot sequence");
@@ -1994,9 +2009,10 @@ async fn v201_request_start_transaction_with_a_valid_txprofile_is_accepted() {
 async fn v201_request_start_transaction_with_a_non_txprofile_charging_profile_is_rejected() {
     let (mut server, addr, log) = start_v201_csms_recording_txns().await;
 
-    let config = ChargePointConfig {
-        meter_values_interval: 3600,
-        ..v201_cp_config(addr, "CP201_REQSTART_BADPROFILE")
+    let config = {
+        let mut cfg = v201_cp_config(addr, "CP201_REQSTART_BADPROFILE");
+        cfg.meter_values_interval = 3600;
+        cfg
     };
     let cp = ChargePoint::new(config).expect("build v201 charge point");
     cp.connect().await.expect("v201 connect + boot sequence");
@@ -2056,9 +2072,10 @@ async fn v201_request_start_transaction_with_a_non_txprofile_charging_profile_is
 async fn v201_request_start_installs_the_txprofile_and_threads_group_id_token() {
     let (mut server, addr, log) = start_v201_csms_recording_txns().await;
 
-    let config = ChargePointConfig {
-        meter_values_interval: 3600,
-        ..v201_cp_config(addr, "CP201_REQSTART_INSTALL")
+    let config = {
+        let mut cfg = v201_cp_config(addr, "CP201_REQSTART_INSTALL");
+        cfg.meter_values_interval = 3600;
+        cfg
     };
     let cp = ChargePoint::new(config).expect("build v201 charge point");
     cp.connect().await.expect("v201 connect + boot sequence");
@@ -2156,10 +2173,11 @@ async fn v201_request_start_installs_the_txprofile_and_threads_group_id_token() 
 async fn v201_set_charging_profile_installs_replaces_and_rejects_faithfully() {
     let (mut server, addr, log) = start_v201_csms_recording_txns().await;
 
-    let config = ChargePointConfig {
+    let config = {
+        let mut cfg = v201_cp_config(addr, "CP201_SETPROFILE");
         // Long interval: this test asserts store state, not metering ticks.
-        meter_values_interval: 3600,
-        ..v201_cp_config(addr, "CP201_SETPROFILE")
+        cfg.meter_values_interval = 3600;
+        cfg
     };
     let cp = ChargePoint::new(config).expect("build v201 charge point");
     cp.connect().await.expect("v201 connect + boot sequence");
@@ -2333,10 +2351,11 @@ async fn v201_set_charging_profile_installs_replaces_and_rejects_faithfully() {
 async fn v201_clear_charging_profile_removes_the_installed_txprofile_over_the_wire() {
     let (mut server, addr, log) = start_v201_csms_recording_txns().await;
 
-    let config = ChargePointConfig {
+    let config = {
+        let mut cfg = v201_cp_config(addr, "CP201_CLEARPROFILE");
         // Long interval: this test asserts store state, not metering ticks.
-        meter_values_interval: 3600,
-        ..v201_cp_config(addr, "CP201_CLEARPROFILE")
+        cfg.meter_values_interval = 3600;
+        cfg
     };
     let cp = ChargePoint::new(config).expect("build v201 charge point");
     cp.connect().await.expect("v201 connect + boot sequence");
@@ -2534,9 +2553,10 @@ async fn v201_periodic_update_reflects_the_installed_txprofile_limit() {
 
     // A 1s meter interval so the periodic Updated sampler ticks promptly; the
     // test waits on the recorded log rather than sleeping a fixed duration.
-    let config = ChargePointConfig {
-        meter_values_interval: 1,
-        ..v201_cp_config(addr, "CP201_ENFORCE")
+    let config = {
+        let mut cfg = v201_cp_config(addr, "CP201_ENFORCE");
+        cfg.meter_values_interval = 1;
+        cfg
     };
     let cp = ChargePoint::new(config).expect("build v201 charge point");
     cp.connect().await.expect("v201 connect + boot sequence");
@@ -2601,9 +2621,10 @@ async fn v201_periodic_update_reflects_the_installed_txprofile_limit() {
 async fn v201_periodic_update_is_unchanged_without_a_binding_profile() {
     let (mut server, addr, log) = start_v201_csms_recording_txns().await;
 
-    let config = ChargePointConfig {
-        meter_values_interval: 1,
-        ..v201_cp_config(addr, "CP201_NOENFORCE")
+    let config = {
+        let mut cfg = v201_cp_config(addr, "CP201_NOENFORCE");
+        cfg.meter_values_interval = 1;
+        cfg
     };
     let cp = ChargePoint::new(config).expect("build v201 charge point");
     cp.connect().await.expect("v201 connect + boot sequence");
@@ -2664,9 +2685,10 @@ async fn v201_periodic_update_is_unchanged_without_a_binding_profile() {
 async fn v201_periodic_update_reflects_a_txdefaultprofile_when_no_txprofile_is_in_force() {
     let (mut server, addr, log) = start_v201_csms_recording_txns().await;
 
-    let config = ChargePointConfig {
-        meter_values_interval: 1,
-        ..v201_cp_config(addr, "CP201_DEFAULT")
+    let config = {
+        let mut cfg = v201_cp_config(addr, "CP201_DEFAULT");
+        cfg.meter_values_interval = 1;
+        cfg
     };
     let cp = ChargePoint::new(config).expect("build v201 charge point");
     cp.connect().await.expect("v201 connect + boot sequence");
@@ -2766,9 +2788,10 @@ async fn v201_request_stop_transaction_accepted_stops_the_live_transaction() {
 
     // Long meter interval so the only events are Started and Ended — keeps the
     // Ended assertion unambiguous (no periodic Updated noise).
-    let config = ChargePointConfig {
-        meter_values_interval: 3600,
-        ..v201_cp_config(addr, "CP201_REQSTOP")
+    let config = {
+        let mut cfg = v201_cp_config(addr, "CP201_REQSTOP");
+        cfg.meter_values_interval = 3600;
+        cfg
     };
     let cp = ChargePoint::new(config).expect("build v201 charge point");
     cp.connect().await.expect("v201 connect + boot sequence");
@@ -2834,9 +2857,10 @@ async fn v201_request_stop_transaction_accepted_stops_the_live_transaction() {
 async fn v201_request_stop_transaction_for_an_unknown_id_is_rejected() {
     let (mut server, addr, log) = start_v201_csms_recording_txns().await;
 
-    let config = ChargePointConfig {
-        meter_values_interval: 3600,
-        ..v201_cp_config(addr, "CP201_REQSTOP_UNKNOWN")
+    let config = {
+        let mut cfg = v201_cp_config(addr, "CP201_REQSTOP_UNKNOWN");
+        cfg.meter_values_interval = 3600;
+        cfg
     };
     let cp = ChargePoint::new(config).expect("build v201 charge point");
     cp.connect().await.expect("v201 connect + boot sequence");
@@ -3505,9 +3529,10 @@ async fn v201_get_charging_profiles_accepts_and_streams_report_then_no_profiles_
 
     // A long meter interval keeps periodic TransactionEvents from cluttering the
     // command stream while we observe the report side effect.
-    let config = ChargePointConfig {
-        meter_values_interval: 3600,
-        ..v201_cp_config(addr, "CP201_GETPROFILES")
+    let config = {
+        let mut cfg = v201_cp_config(addr, "CP201_GETPROFILES");
+        cfg.meter_values_interval = 3600;
+        cfg
     };
     let cp = ChargePoint::new(config).expect("build v201 charge point");
     cp.connect().await.expect("v201 connect + boot sequence");
@@ -3780,9 +3805,10 @@ async fn v201_sign_certificate_originates_with_placeholder_csr_over_the_wire() {
 async fn v201_get_charging_profiles_enumerates_default_and_ceiling_stores() {
     let (mut server, addr, reports) = start_v201_csms_recording_charging_profile_reports().await;
 
-    let config = ChargePointConfig {
-        meter_values_interval: 3600,
-        ..v201_cp_config(addr, "CP201_GETPROFILES_ALL")
+    let config = {
+        let mut cfg = v201_cp_config(addr, "CP201_GETPROFILES_ALL");
+        cfg.meter_values_interval = 3600;
+        cfg
     };
     let cp = ChargePoint::new(config).expect("build v201 charge point");
     cp.connect().await.expect("v201 connect + boot sequence");
@@ -4054,9 +4080,10 @@ async fn v201_get_charging_profiles_enumerates_default_and_ceiling_stores() {
 async fn v201_clear_charging_profile_clears_default_and_ceiling_stores_over_the_wire() {
     let (mut server, addr, reports) = start_v201_csms_recording_charging_profile_reports().await;
 
-    let config = ChargePointConfig {
-        meter_values_interval: 3600,
-        ..v201_cp_config(addr, "CP201_CLEARPROFILE_ALL")
+    let config = {
+        let mut cfg = v201_cp_config(addr, "CP201_CLEARPROFILE_ALL");
+        cfg.meter_values_interval = 3600;
+        cfg
     };
     let cp = ChargePoint::new(config).expect("build v201 charge point");
     cp.connect().await.expect("v201 connect + boot sequence");
@@ -4289,11 +4316,12 @@ async fn v201_sign_certificate_is_refused_on_a_1_6j_station() {
     // so originating it on a `V16J` station is refused up front (NotSupported),
     // never put on the wire. No CSMS is needed — the guard short-circuits before
     // any connection check.
-    let cp = ChargePoint::new(ChargePointConfig {
-        charge_point_id: "CP16_SIGNCERT".to_string(),
-        central_system_url: "ws://127.0.0.1:1".to_string(),
-        auto_reconnect: false,
-        ..ChargePointConfig::for_version(OcppVersion::V16J)
+    let cp = ChargePoint::new({
+        let mut cfg = ChargePointConfig::for_version(OcppVersion::V16J);
+        cfg.charge_point_id = "CP16_SIGNCERT".to_string();
+        cfg.central_system_url = "ws://127.0.0.1:1".to_string();
+        cfg.auto_reconnect = false;
+        cfg
     })
     .expect("build 1.6J charge point");
 
@@ -4455,11 +4483,12 @@ async fn v201_get_15118_ev_certificate_is_refused_on_a_1_6j_station() {
     // originating it on a `V16J` station is refused up front (NotSupported),
     // never put on the wire. No CSMS is needed — the guard short-circuits before
     // any connection check.
-    let cp = ChargePoint::new(ChargePointConfig {
-        charge_point_id: "CP16_15118EVCERT".to_string(),
-        central_system_url: "ws://127.0.0.1:1".to_string(),
-        auto_reconnect: false,
-        ..ChargePointConfig::for_version(OcppVersion::V16J)
+    let cp = ChargePoint::new({
+        let mut cfg = ChargePointConfig::for_version(OcppVersion::V16J);
+        cfg.charge_point_id = "CP16_15118EVCERT".to_string();
+        cfg.central_system_url = "ws://127.0.0.1:1".to_string();
+        cfg.auto_reconnect = false;
+        cfg
     })
     .expect("build 1.6J charge point");
 

@@ -74,14 +74,13 @@ async fn main() -> Result<()> {
     let args = parse_args();
 
     // `for_version` keeps `protocol_version` and the offered WebSocket
-    // subprotocol in step; the struct update keeps both.
-    let config = ChargePointConfig {
-        charge_point_id: args.id.clone(),
-        central_system_url: args.url.clone(),
-        connector_count: 1,
-        meter_values_interval: 5,
-        ..ChargePointConfig::for_version(args.version)
-    };
+    // subprotocol in step. `ChargePointConfig` is `#[non_exhaustive]`: start
+    // from it and set the fields you need.
+    let mut config = ChargePointConfig::for_version(args.version);
+    config.charge_point_id = args.id.clone();
+    config.central_system_url = args.url.clone();
+    config.connector_count = 1;
+    config.meter_values_interval = 5;
     let cp = ChargePoint::new(config).context("invalid charge point configuration")?;
 
     println!(

@@ -51,6 +51,7 @@ use crate::{DispatchHandler, MessageHandler, TransportConfig, TransportEvent};
 /// Lets callers simulate `Pending`/`Rejected` boot flows and tune the heartbeat
 /// interval the CSMS advertises, without writing their own handlers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CentralSystemConfig {
     /// Heartbeat interval (seconds) returned in the `BootNotification` response.
     ///

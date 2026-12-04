@@ -2,8 +2,7 @@
 
 use crate::{
     error::TransportResult, pending::PendingCallMap, server::reply_to_undecodable_frame,
-    websocket::client::connect, ConnectionState, MessageHandler, Transport, TransportConfig,
-    TransportEvent,
+    websocket::client::connect, ConnectionState, MessageHandler, TransportConfig, TransportEvent,
 };
 use futures_util::{SinkExt, StreamExt};
 use ocpp_messages::Message;
@@ -191,6 +190,10 @@ impl WebSocketClient {
                                                     Err(e) => error!("Handler error: {}", e),
                                                 }
                                             }
+                                            other => warn!(
+                                                "Ignoring {:?} frame",
+                                                other.message_type()
+                                            ),
                                         }
                                         message_handler
                                             .handle_event(TransportEvent::MessageReceived {
@@ -315,9 +318,12 @@ impl WebSocketClient {
     }
 }
 
-#[async_trait::async_trait]
-impl Transport for WebSocketClient {
-    async fn send_message(&self, message: Message) -> OcppResult<()> {
+impl WebSocketClient {
+    /// Queue a frame for the connection's send task.
+    ///
+    /// Fails with [`OcppError::Transport`] when the client is not connected or
+    /// the send task has stopped.
+    pub async fn send_message(&self, message: Message) -> OcppResult<()> {
         debug!("Sending message: {}", message.unique_id());
 
         let tx = self.message_tx.read().await;
@@ -333,18 +339,16 @@ impl Transport for WebSocketClient {
         }
     }
 
-    async fn close(&self) -> OcppResult<()> {
+    /// Close the connection: [`disconnect`](Self::disconnect) with the error
+    /// mapped to an [`OcppError`].
+    pub async fn close(&self) -> OcppResult<()> {
         self.disconnect().await.map_err(|e| OcppError::Transport {
             message: format!("Failed to close connection: {}", e),
         })
     }
 
-    fn state(&self) -> ConnectionState {
-        // Sync accessor; use state_async() from async contexts.
-        ConnectionState::Connected
-    }
-
-    fn connection_id(&self) -> Uuid {
+    /// The id of this connection, as carried by its `TransportEvent`s.
+    pub fn connection_id(&self) -> Uuid {
         self.connection_id
     }
 }

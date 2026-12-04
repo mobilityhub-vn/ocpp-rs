@@ -311,6 +311,7 @@ pub mod pretty {
                     error.unique_id, error.error_code, error.error_description
                 )
             }
+            other => other.to_string(),
         }
     }
 }

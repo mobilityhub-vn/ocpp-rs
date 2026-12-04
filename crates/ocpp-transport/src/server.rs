@@ -1293,6 +1293,10 @@ async fn handle_cp_socket(
                             );
                         }
                     }
+                    Some(other) => {
+                        // A frame kind this release decodes but does not act on.
+                        warn!("Ignoring {:?} frame from '{}'", other.message_type(), charge_point_id);
+                    }
                     None => {
                         // A CALLERROR whose `error_code` is outside the spec set
                         // fails `classify_frame`'s strict decode (`.ok()` → None).
@@ -1472,7 +1476,7 @@ fn has_typed_event(version: Option<OcppVersion>, action: &str) -> bool {
             action,
             "BootNotification" | "StatusNotification" | "TransactionEvent" | "MeterValues"
         ),
-        None => false,
+        _ => false,
     }
 }
 

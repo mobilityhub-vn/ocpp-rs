@@ -667,6 +667,10 @@ impl TransportMessageHandler for MessageHandler {
 
                 Ok(None)
             }
+            other => {
+                debug!("Ignoring {:?} frame", other.message_type());
+                Ok(None)
+            }
         }
     }
 

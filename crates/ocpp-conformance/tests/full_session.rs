@@ -160,18 +160,19 @@ async fn start_csms(dispatcher: ActionDispatcher) -> (OcppServer, SocketAddr) {
 }
 
 fn cp_config(addr: SocketAddr, id: &str) -> ChargePointConfig {
-    ChargePointConfig {
-        charge_point_id: id.to_string(),
-        central_system_url: format!("ws://{addr}"),
+    {
+        let mut cfg = ChargePointConfig::default();
+        cfg.charge_point_id = id.to_string();
+        cfg.central_system_url = format!("ws://{addr}");
         // One physical connector keeps the boot announcement deterministic
         // (connector 0 for the CP plus connector 1).
-        connector_count: 1,
+        cfg.connector_count = 1;
         // Sample meter values every second so a `MeterValues` frame lands
         // quickly inside the transaction window.
-        meter_values_interval: 1,
+        cfg.meter_values_interval = 1;
         // Deterministic: no background reconnect storm racing the assertions.
-        auto_reconnect: false,
-        ..ChargePointConfig::default()
+        cfg.auto_reconnect = false;
+        cfg
     }
 }
 

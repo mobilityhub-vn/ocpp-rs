@@ -62,13 +62,14 @@ async fn start_csms(dispatcher: ActionDispatcher) -> (OcppServer, SocketAddr) {
 }
 
 fn cp_config(addr: SocketAddr, id: &str) -> ChargePointConfig {
-    ChargePointConfig {
-        charge_point_id: id.to_string(),
-        central_system_url: format!("ws://{addr}"),
-        connector_count: 1,
-        auto_reconnect: false,
-        meter_values_interval: 3600,
-        ..ChargePointConfig::default()
+    {
+        let mut cfg = ChargePointConfig::default();
+        cfg.charge_point_id = id.to_string();
+        cfg.central_system_url = format!("ws://{addr}");
+        cfg.connector_count = 1;
+        cfg.auto_reconnect = false;
+        cfg.meter_values_interval = 3600;
+        cfg
     }
 }
 
@@ -100,9 +101,10 @@ async fn csms_local_list_capacity_is_bounded_and_reported() {
     let (mut server, addr) = start_csms(csms_dispatcher()).await;
 
     // A CP whose Local Authorization List holds at most two entries.
-    let cp = ChargePoint::new(ChargePointConfig {
-        local_auth_list_max_length: 2,
-        ..cp_config(addr, cp_id)
+    let cp = ChargePoint::new({
+        let mut cfg = cp_config(addr, cp_id);
+        cfg.local_auth_list_max_length = 2;
+        cfg
     })
     .expect("build charge point");
     cp.connect().await.expect("connect + boot sequence");

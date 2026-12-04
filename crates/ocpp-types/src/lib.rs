@@ -19,6 +19,7 @@ pub use uuid::Uuid;
 
 /// OCPP protocol version
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum OcppVersion {
     #[serde(rename = "1.6")]
     V16J,
@@ -59,6 +60,7 @@ impl std::fmt::Display for OcppVersion {
 /// Message type identifier for OCPP messages
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
+#[non_exhaustive]
 pub enum MessageType {
     Call = 2,
     CallResult = 3,

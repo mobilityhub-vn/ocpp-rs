@@ -67,11 +67,11 @@ ocpp-cp = { git = "https://github.com/mobilityhub-vn/ocpp-rs", tag = "v1.0.0" }
 use ocpp_cp::{ChargePoint, ChargePointConfig};
 use ocpp_types::{common::Reason, ConnectorId};
 
-let config = ChargePointConfig {
-    charge_point_id: "CP001".to_string(),
-    central_system_url: "ws://127.0.0.1:9000".to_string(),
-    ..ChargePointConfig::default() // OCPP 1.6J; use ChargePointConfig::for_version(OcppVersion::V201) for 2.0.1
-};
+// OCPP 1.6J; use ChargePointConfig::for_version(OcppVersion::V201) for 2.0.1.
+// The config is #[non_exhaustive]: start from a default and set fields.
+let mut config = ChargePointConfig::default();
+config.charge_point_id = "CP001".to_string();
+config.central_system_url = "ws://127.0.0.1:9000".to_string();
 let cp = ChargePoint::new(config)?;
 cp.connect().await?; // opens the WebSocket and runs BootNotification
 

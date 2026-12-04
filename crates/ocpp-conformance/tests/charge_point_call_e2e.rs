@@ -125,16 +125,17 @@ async fn start_csms(dispatcher: ActionDispatcher, swallow: &[&str]) -> (OcppServ
 }
 
 fn cp_config(addr: SocketAddr, id: &str) -> ChargePointConfig {
-    ChargePointConfig {
-        charge_point_id: id.to_string(),
-        central_system_url: format!("ws://{addr}"),
-        connector_count: 1,
+    {
+        let mut cfg = ChargePointConfig::default();
+        cfg.charge_point_id = id.to_string();
+        cfg.central_system_url = format!("ws://{addr}");
+        cfg.connector_count = 1;
         // A short per-call timeout keeps the timeout test quick while leaving
         // ample headroom for a loopback boot round-trip.
-        call_timeout: 2,
+        cfg.call_timeout = 2;
         // Deterministic: no background reconnect storm racing the assertions.
-        auto_reconnect: false,
-        ..ChargePointConfig::default()
+        cfg.auto_reconnect = false;
+        cfg
     }
 }
 

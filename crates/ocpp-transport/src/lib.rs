@@ -39,6 +39,7 @@ use uuid::Uuid;
 
 /// Transport configuration
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct TransportConfig {
     /// Maximum message size in bytes
     pub max_message_size: usize,
@@ -340,22 +341,6 @@ impl MessageContext {
             None => context,
         }
     }
-}
-
-/// Transport trait for sending and receiving messages
-#[async_trait::async_trait]
-pub trait Transport: Send + Sync {
-    /// Send a message
-    async fn send_message(&self, message: Message) -> OcppResult<()>;
-
-    /// Close the connection
-    async fn close(&self) -> OcppResult<()>;
-
-    /// Get connection state
-    fn state(&self) -> ConnectionState;
-
-    /// Get connection ID
-    fn connection_id(&self) -> Uuid;
 }
 
 /// Message handler trait: what the server and the client hand inbound frames

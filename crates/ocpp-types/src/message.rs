@@ -21,6 +21,7 @@ use uuid::Uuid;
 /// misread as a CALL though both carry strings at the same positions
 /// (Issue #321). Anything that is not such an array is refused.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Message {
     /// Call message (request)
     Call(CallMessage),
@@ -507,6 +508,7 @@ impl std::fmt::Display for CallErrorMessage {
 /// Raw OCPP message as received over the wire (array format)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
+#[non_exhaustive]
 pub enum RawMessage {
     /// Call message: [2, "unique_id", "action", payload]
     Call(u8, String, String, serde_json::Value),

@@ -38,10 +38,11 @@ use tokio::time::timeout;
 /// A 2.0.1 CSMS that also authorizes every token (the stock builder leaves
 /// `Authorize` to the host).
 async fn start_csms() -> (OcppServer, UnboundedReceiver<TransportEvent>, SocketAddr) {
-    let config = CentralSystemConfigV201 {
+    let config = {
+        let mut cfg = CentralSystemConfigV201::default();
         // A long interval keeps the heartbeat out of the assertions.
-        boot_interval: 3600,
-        ..CentralSystemConfigV201::default()
+        cfg.boot_interval = 3600;
+        cfg
     };
     let (mut server, events) =
         central_system_service_v201(config, TransportConfig::default(), |d| {

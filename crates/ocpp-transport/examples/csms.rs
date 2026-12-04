@@ -188,6 +188,7 @@ fn print_event(event: &TransportEvent) {
                 "received      {connection_id}: CALLERROR for {}",
                 error.unique_id
             ),
+            other => println!("received      {connection_id}: {other}"),
         },
         TransportEvent::BootNotification {
             cp_id,
@@ -258,28 +259,22 @@ async fn main() {
         Version::V16 => ("ocpp1.6", "OCPP 1.6J"),
         Version::V201 => ("ocpp2.0.1", "OCPP 2.0.1"),
     };
-    let transport = TransportConfig {
-        sub_protocols: vec![subprotocol.to_string()],
-        ..TransportConfig::default()
-    };
+    // The config structs are `#[non_exhaustive]`: start from the defaults and
+    // set the fields you need.
+    let mut transport = TransportConfig::default();
+    transport.sub_protocols = vec![subprotocol.to_string()];
 
     let (mut server, mut events) = match args.version {
-        Version::V16 => central_system_service(
-            CentralSystemConfig {
-                boot_interval: args.heartbeat_interval,
-                ..CentralSystemConfig::default()
-            },
-            transport,
-            register_v16_session_handlers,
-        ),
-        Version::V201 => central_system_service_v201(
-            CentralSystemConfigV201 {
-                boot_interval: args.heartbeat_interval,
-                ..CentralSystemConfigV201::default()
-            },
-            transport,
-            register_v201_session_handlers,
-        ),
+        Version::V16 => {
+            let mut config = CentralSystemConfig::default();
+            config.boot_interval = args.heartbeat_interval;
+            central_system_service(config, transport, register_v16_session_handlers)
+        }
+        Version::V201 => {
+            let mut config = CentralSystemConfigV201::default();
+            config.boot_interval = args.heartbeat_interval;
+            central_system_service_v201(config, transport, register_v201_session_handlers)
+        }
     };
 
     if let Err(e) = server.start(&args.listen).await {

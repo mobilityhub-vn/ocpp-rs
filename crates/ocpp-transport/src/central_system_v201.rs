@@ -70,6 +70,7 @@ use crate::{central_system_server_v201, DispatchHandler, TransportConfig, Transp
 /// twin of [`CentralSystemConfig`](crate::CentralSystemConfig); it carries the
 /// 2.0.1 [`RegistrationStatusEnumType`] rather than the 1.6J `RegistrationStatus`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CentralSystemConfigV201 {
     /// Heartbeat interval (seconds) returned in the `BootNotification` response.
     ///

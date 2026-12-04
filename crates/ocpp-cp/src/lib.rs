@@ -77,9 +77,7 @@ use ocpp_messages::{
     ActionDispatcher, CallMessage, Message, MessageType, OcppAction, SchemaValidator,
 };
 use ocpp_transport::client::WebSocketClient;
-use ocpp_transport::{
-    MessageHandler as TransportMessageHandler, Transport, TransportConfig, TransportEvent,
-};
+use ocpp_transport::{MessageHandler as TransportMessageHandler, TransportConfig, TransportEvent};
 use ocpp_types::common::{
     AuthorizationStatus, AvailabilityStatus, IdTagInfo, KeyValue, Measurand, ReadingContext, Reason,
 };
@@ -205,6 +203,7 @@ use v201_command::ConnectorReservState;
 /// retained by the CP so a subsequent
 /// `TriggerMessage(FirmwareStatusNotification)` reports them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum FirmwareUpdateOutcome {
     /// Happy path: `Downloading → Downloaded → Installing → Installed`.
     #[default]
@@ -227,6 +226,7 @@ pub enum FirmwareUpdateOutcome {
 /// always `UnlockFailed` regardless of this knob (the CP cannot unlock a
 /// connector it does not have).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum UnlockConnectorOutcome {
     /// Happy path: the lock is controllable. A valid connector unlocks
     /// (`Unlocked`); any active transaction on it is stopped first (reason
@@ -247,6 +247,7 @@ pub enum UnlockConnectorOutcome {
 /// none, a silent no-op. The outcome is returned (never panicked) so a caller or
 /// test can assert exactly what the injection did without inspecting the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MonitorTripOutcome {
     /// No installed monitor watches the injected (component, variable) identity,
     /// so no `NotifyEvent` was emitted. The benign case a caller uses to tell a
@@ -290,6 +291,7 @@ pub enum MonitorTripOutcome {
 /// ([`ChargePoint::unplug_cable`], [`ChargePoint::ev_departed`]) return
 /// `TxStopPointOutcome`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ChargingStateChangeOutcome {
     /// No transaction is active on the target EVSE, so the suspend/resume was
     /// inert — no event emitted, no `seqNo` burned. The benign case a caller
@@ -348,6 +350,7 @@ pub enum ChargingStateChangeOutcome {
 /// Returned (never panicked) so a caller or test can tell a transaction that was
 /// ended from a release that ended nothing, without inspecting the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TxStopPointOutcome {
     /// No transaction is open on the target EVSE (or the EVSE does not exist),
     /// so there was nothing to end — no event emitted.
@@ -378,6 +381,7 @@ pub enum TxStopPointOutcome {
 /// The schedule leg is emitted **only** on [`Accepted`](Self::Accepted); the other
 /// two arms mean the needs leg alone ran and the schedule was never sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum EvChargingNegotiationOutcome {
     /// The CSMS answered the needs leg `Rejected` (smart-charging service not
     /// available). The negotiation stopped; the schedule leg was **not** emitted.
@@ -401,6 +405,15 @@ pub enum EvChargingNegotiationOutcome {
 /// Default OCPP version for a Charge Point config — 1.6J, the version the
 /// simulator's runtime speaks today. Used by `#[serde(default)]` on
 /// [`ChargePointConfig::protocol_version`] so older serialized configs load.
+/// The arm of a match on the station's `protocol_version` for a version other
+/// than 1.6J and 2.0.1. [`ChargePoint::new`] refuses any other version, so a
+/// constructed station never reaches it.
+macro_rules! unsupported_version {
+    () => {
+        unreachable!("ChargePoint::new accepts only OCPP 1.6J and 2.0.1")
+    };
+}
+
 fn default_protocol_version() -> OcppVersion {
     OcppVersion::V16J
 }
@@ -414,10 +427,7 @@ fn default_protocol_version() -> OcppVersion {
 /// offers exactly the one version it speaks (unlike the CSMS/server side, which
 /// may *accept* several); this keeps the negotiated protocol honest.
 pub fn subprotocols_for(version: OcppVersion) -> Vec<String> {
-    match version {
-        OcppVersion::V16J => vec!["ocpp1.6".to_string()],
-        OcppVersion::V201 => vec!["ocpp2.0.1".to_string()],
-    }
+    vec![version.subprotocol().to_string()]
 }
 
 /// Normalize a 2.0.1 `RegistrationStatusEnumType` onto the 1.6J
@@ -501,6 +511,7 @@ struct BootOutcome {
 
 /// Charge point configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ChargePointConfig {
     /// Charge point identifier
     pub charge_point_id: String,
@@ -743,9 +754,10 @@ impl Default for ChargePointConfig {
             // negotiate a version this client does not talk. The offered set is
             // derived from `protocol_version` via `subprotocols_for`, so the
             // handshake stays honest as the CP learns 2.0.1.
-            transport_config: TransportConfig {
-                sub_protocols: subprotocols_for(OcppVersion::V16J),
-                ..TransportConfig::default()
+            transport_config: {
+                let mut cfg = TransportConfig::default();
+                cfg.sub_protocols = subprotocols_for(OcppVersion::V16J);
+                cfg
             },
         }
     }
@@ -805,6 +817,7 @@ impl ChargePointConfig {
 
 /// Charge point events
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum ChargePointEvent {
     /// Charge point started
     Started,
@@ -1194,7 +1207,7 @@ impl TransportMessageHandler for CpHandler {
             Message::Call(c) => c,
             // CALLRESULT and CALLERROR are resolved by PendingCallMap in the
             // transport recv loop before handle_message is ever invoked.
-            Message::CallResult(_) | Message::CallError(_) => return Ok(None),
+            _ => return Ok(None),
         };
 
         let unique_id = call.unique_id.clone();
@@ -1701,6 +1714,16 @@ impl ChargePoint {
     /// `tx_stop_points` list that names `DataSigned`, which the simulator cannot
     /// model (it has no signed meter value to react to).
     pub fn new(config: ChargePointConfig) -> Result<Self> {
+        if !matches!(
+            config.protocol_version,
+            OcppVersion::V16J | OcppVersion::V201
+        ) {
+            return Err(ChargePointError::configuration(format!(
+                "protocol_version {} is not supported: the simulator speaks OCPP 1.6J and 2.0.1",
+                config.protocol_version
+            ))
+            .into());
+        }
         for (field, points) in [
             ("tx_start_points", &config.tx_start_points),
             ("tx_stop_points", &config.tx_stop_points),
@@ -1744,6 +1767,7 @@ impl ChargePoint {
             Some(Arc::new(match config.protocol_version {
                 OcppVersion::V16J => SchemaValidator::v16j(),
                 OcppVersion::V201 => SchemaValidator::v201(),
+                _ => unsupported_version!(),
             }))
         } else {
             None
@@ -2169,6 +2193,7 @@ impl ChargePoint {
                     }
                 });
             }
+            _ => unsupported_version!(),
         }
 
         // ChangeConfiguration — write to ConfigurationStore
@@ -4263,6 +4288,7 @@ impl ChargePoint {
                     }
                 });
             }
+            _ => unsupported_version!(),
         }
 
         // TriggerMessage — acknowledge, then send the requested message as a real
@@ -4339,6 +4365,7 @@ impl ChargePoint {
                     }
                 });
             }
+            _ => unsupported_version!(),
         }
 
         // GetDiagnostics — acknowledge with the file name the CP would upload,
@@ -4827,6 +4854,7 @@ impl ChargePoint {
                     }
                 });
             }
+            _ => unsupported_version!(),
         }
 
         // CancelReservation — the teardown counterpart to ReserveNow: the CSMS
@@ -4990,6 +5018,7 @@ impl ChargePoint {
                     }
                 });
             }
+            _ => unsupported_version!(),
         }
 
         // SetChargingProfile — install a Smart Charging profile on the station.
@@ -5152,6 +5181,7 @@ impl ChargePoint {
                     }
                 });
             }
+            _ => unsupported_version!(),
         }
 
         // ClearChargingProfile — the teardown counterpart to SetChargingProfile:
@@ -5258,6 +5288,7 @@ impl ChargePoint {
                     }
                 });
             }
+            _ => unsupported_version!(),
         }
 
         // GetCompositeSchedule — report the effective charging schedule for a
@@ -5435,6 +5466,7 @@ impl ChargePoint {
                     }
                 });
             }
+            _ => unsupported_version!(),
         }
 
         // ClearCache — empty the authorization cache, then accept (Issue #23).
@@ -5479,6 +5511,7 @@ impl ChargePoint {
                     }
                 });
             }
+            _ => unsupported_version!(),
         }
 
         // DataTransfer — route by (vendorId, messageId) through the registry.
@@ -5515,6 +5548,7 @@ impl ChargePoint {
                     async move { Ok(v201_data_transfer::dispatch(&data_transfer, &req)) }
                 });
             }
+            _ => unsupported_version!(),
         }
 
         // GetLocalListVersion — report the version of the Local Authorization
@@ -5554,6 +5588,7 @@ impl ChargePoint {
                     }
                 });
             }
+            _ => unsupported_version!(),
         }
 
         // SendLocalList — apply a Full or Differential update to the Local
@@ -5596,6 +5631,7 @@ impl ChargePoint {
                     }
                 });
             }
+            _ => unsupported_version!(),
         }
 
         d
@@ -6227,6 +6263,7 @@ impl ChargePoint {
                     current_time,
                 })
             }
+            _ => unsupported_version!(),
         }
     }
 
@@ -6289,6 +6326,7 @@ impl ChargePoint {
         let first_connector = match self.config.protocol_version {
             OcppVersion::V16J => 0,
             OcppVersion::V201 => 1,
+            _ => unsupported_version!(),
         };
         for connector_id in first_connector..=self.config.connector_count {
             self.send_status_notification(
@@ -6365,6 +6403,7 @@ impl ChargePoint {
                 self.start_v201_meter_sampler(connector_id, transaction_id)
                     .await
             }
+            _ => unsupported_version!(),
         }
     }
 
@@ -6799,6 +6838,7 @@ impl ChargePoint {
                 .map(|response| {
                     v201_authorize::id_token_info_to_id_tag_info(&response.id_token_info)
                 }),
+            _ => unsupported_version!(),
         };
         match answer {
             Ok(id_tag_info) => Ok(id_tag_info),
@@ -8728,6 +8768,7 @@ impl ChargePoint {
                 }
                 Ok(transaction_id)
             }
+            _ => unsupported_version!(),
         }
     }
 
@@ -9446,6 +9487,7 @@ impl ChargePoint {
                     return Err(e);
                 }
             }
+            _ => unsupported_version!(),
         }
         Ok(())
     }
@@ -9863,6 +9905,7 @@ impl ChargePoint {
                 })
                 .await?;
             }
+            _ => unsupported_version!(),
         }
 
         Ok(())
@@ -11162,7 +11205,7 @@ impl TransportMessageHandler for ChargePoint {
     async fn handle_message(&self, message: Message) -> OcppResult<Option<Message>> {
         let call = match message {
             Message::Call(c) => c,
-            Message::CallResult(_) | Message::CallError(_) => return Ok(None),
+            _ => return Ok(None),
         };
 
         let unique_id = call.unique_id.clone();

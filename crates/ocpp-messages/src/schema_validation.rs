@@ -890,11 +890,13 @@ impl SchemaValidator {
     }
 
     /// Build the validator for `version`: [`v16j`](Self::v16j) or
-    /// [`v201`](Self::v201).
-    pub fn for_version(version: OcppVersion) -> Self {
+    /// [`v201`](Self::v201). `None` for a version whose schemas this release
+    /// does not bundle.
+    pub fn for_version(version: OcppVersion) -> Option<Self> {
         match version {
-            OcppVersion::V16J => Self::v16j(),
-            OcppVersion::V201 => Self::v201(),
+            OcppVersion::V16J => Some(Self::v16j()),
+            OcppVersion::V201 => Some(Self::v201()),
+            _ => None,
         }
     }
 
@@ -1045,7 +1047,7 @@ fn keyword_priority(keyword: SchemaKeyword) -> u8 {
         SchemaKeyword::MaxLength => 3,
         SchemaKeyword::AdditionalProperties => 2,
         SchemaKeyword::Required => 1,
-        SchemaKeyword::Other => 0,
+        _ => 0,
     }
 }
 

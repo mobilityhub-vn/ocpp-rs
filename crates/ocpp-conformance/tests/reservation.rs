@@ -139,13 +139,14 @@ async fn recv_status_notification(
 }
 
 fn cp_config(addr: SocketAddr, id: &str) -> ChargePointConfig {
-    ChargePointConfig {
-        charge_point_id: id.to_string(),
-        central_system_url: format!("ws://{addr}"),
-        connector_count: 1,
-        auto_reconnect: false,
-        meter_values_interval: 3600,
-        ..ChargePointConfig::default()
+    {
+        let mut cfg = ChargePointConfig::default();
+        cfg.charge_point_id = id.to_string();
+        cfg.central_system_url = format!("ws://{addr}");
+        cfg.connector_count = 1;
+        cfg.auto_reconnect = false;
+        cfg.meter_values_interval = 3600;
+        cfg
     }
 }
 
