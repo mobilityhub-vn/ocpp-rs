@@ -235,6 +235,11 @@ What it does not do is listed next.
   place across a decode and re-encode (issue #411). Integers and short decimals round-trip exactly. In
   OCPP 1.6J meter values are strings on the wire and are not affected; in 2.0.1 `sampledValue.value` is
   a JSON number. This is accepted and documented; `serde_json`'s `arbitrary_precision` is not used.
+- **chrono in the public API.** Timestamps are `chrono::DateTime<Utc>` (re-exported as
+  `ocpp_types::DateTime` and `ocpp_types::Utc`). RustSec lists `chrono` as unmaintained
+  (RUSTSEC-2026-0543): an informational advisory, with no known vulnerability. Moving to another time
+  crate changes public types, so it waits for a major version; `cargo audit` in CI reports the warning
+  without failing.
 
 ## Conformance
 

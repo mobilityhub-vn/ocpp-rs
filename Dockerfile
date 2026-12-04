@@ -21,7 +21,11 @@ RUN cargo build --release --locked -p ocpp-transport --example csms
 
 FROM debian:bookworm-slim AS runtime
 
+# `upgrade` takes the Debian security fixes published since the base tag was
+# built (trivy found fixable HIGH CVEs in libpam, zlib and zstd of
+# debian:bookworm-slim on 2026-12-05).
 RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends ca-certificates libssl3 \
     && rm -rf /var/lib/apt/lists/* \
     && addgroup --gid 1001 --system ocpp \

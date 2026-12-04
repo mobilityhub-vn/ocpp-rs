@@ -10,7 +10,7 @@ one version number. Numbers like `#259` are GitHub issue or pull request numbers
 
 ## [Unreleased]
 
-## [1.0.0] - 2026-12-04
+## [1.0.0] - 2026-12-05
 
 The first stable release. OCPP 1.6J and OCPP 2.0.1 are both supported. This version is distributed as a
 git tag and a GitHub Release; the crates are not published on crates.io (see [RELEASING.md](RELEASING.md)).
@@ -399,6 +399,25 @@ Notable fixes made on the way to 1.0.0:
   claims the transaction first; the second gets `NotFound`. A 2.0.1 `TransactionEvent(Ended)` that
   fails no longer drops the session: the transaction stays open and a retried stop sends the same
   `Ended`, with the same `seqNo`.
+- `ocpp_messages::serialization::format::validate_json_structure` read the MessageTypeId through a cast
+  to `u8`, so `[258, ...]` passed as a CALL. It now compares the whole integer. The decoder the server and
+  client use was not affected.
+
+### Security
+
+- Dependencies updated in `Cargo.lock` for the RustSec advisories open on 2026-12-05, all within MSRV
+  1.88: `h2` 0.4.21 (RUSTSEC-2026-0258, unbounded empty DATA frames), `url` 2.5.9 (RUSTSEC-2026-0592,
+  stack overflow in `Url::origin()`), `tokio` 1.54.1 (RUSTSEC-2026-0386, `AsyncFd` I/O safety) and
+  `anyhow` 1.0.105 (RUSTSEC-2026-0190, `downcast_mut` unsoundness). The yanked `pin-project-lite` 0.2.17
+  is replaced by 0.2.19. None of them was reachable through ocpp-rs: the server speaks HTTP/1.1 only, so
+  `h2` never serves a peer, and neither ocpp-rs nor its WebSocket and schema crates call `Url::origin()`,
+  `AsyncFd` or `downcast_mut`.
+- The demo Docker image runs `apt-get upgrade` in its runtime stage, which takes the Debian fixes for the
+  HIGH CVEs found in `debian:bookworm-slim` (CVE-2025-6020 in PAM, CVE-2026-85091 in zlib,
+  CVE-2026-124851 in zstd).
+- CI's Security Audit job runs `cargo audit --deny unsound --deny yanked` on the committed `Cargo.lock`.
+  It used `rustsec/audit-check`, which regenerated the lock file first and so audited the newest
+  compatible versions, not the locked ones: it stayed green while the lock held the advisories above.
 
 ### Known limitations
 
@@ -415,6 +434,9 @@ The full list, with reasons, is in the [README](README.md#known-limitations). In
 - The simulator's 1.6J security extension has no PKI: certificates are judged by PEM armor and size, and
   firmware signatures are not verified.
 - OCPP 2.0, OCPP 2.1 and SOAP are not supported. OCPP 2.1 is planned for 1.1.
+- Timestamps in the public API are `chrono::DateTime<Utc>`, and RustSec lists `chrono` as unmaintained
+  (RUSTSEC-2026-0543, an informational advisory with no known vulnerability). Replacing it changes the
+  public types, so it waits for a major version.
 
 ### Notes for downstream copies
 

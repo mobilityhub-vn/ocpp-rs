@@ -5,6 +5,11 @@
 # dependency tree with the old CSMS/metrics scaffolding, so it no longer
 # applied. Add an entry only with a comment naming the advisory, why it does
 # not apply or cannot be fixed yet, and the issue tracking it.
+#
+# Known warning, not ignored: RUSTSEC-2026-0543 (chrono is unmaintained). It
+# is informational, so CI (`cargo audit --deny unsound --deny yanked`) reports
+# it without failing. chrono's `DateTime<Utc>` is in the public API, so
+# replacing it waits for a major version (CHANGELOG, 1.0.0 known limitations).
 
 [advisories]
 ignore = []

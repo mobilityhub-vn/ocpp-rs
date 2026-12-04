@@ -186,10 +186,11 @@ pub mod format {
             });
         }
 
-        let msg_type = array[0].as_u64().unwrap_or(0) as u8;
-        if ![2, 3, 4].contains(&msg_type) {
+        // Compared as the full integer: a cast to `u8` would read 258 as 2.
+        let msg_type = array[0].as_u64();
+        if !matches!(msg_type, Some(2..=4)) {
             return Err(OcppError::ProtocolViolation {
-                message: format!("Invalid message type: {}", msg_type),
+                message: format!("Invalid message type: {}", array[0]),
             });
         }
 
@@ -202,10 +203,9 @@ pub mod format {
 
         // Validate based on message type
         match msg_type {
-            2 => validate_call_structure(array)?,
-            3 => validate_call_result_structure(array)?,
-            4 => validate_call_error_structure(array)?,
-            _ => unreachable!(),
+            Some(2) => validate_call_structure(array)?,
+            Some(3) => validate_call_result_structure(array)?,
+            _ => validate_call_error_structure(array)?,
         }
 
         Ok(())
@@ -444,6 +444,13 @@ mod tests {
         // Invalid: wrong message type
         let invalid_msg_type = json!([1, "test-id", "Action", {}]);
         assert!(format::validate_json_structure(&invalid_msg_type).is_err());
+
+        // Invalid: a type id that only truncates to 2 (258 = 0x102), and a
+        // non-integer one
+        let truncated_msg_type = json!([258, "test-id", "Action", {}]);
+        assert!(format::validate_json_structure(&truncated_msg_type).is_err());
+        let fractional_msg_type = json!([2.5, "test-id", "Action", {}]);
+        assert!(format::validate_json_structure(&fractional_msg_type).is_err());
 
         // Invalid: unique ID not string
         let invalid_id = json!([2, 123, "Action", {}]);
