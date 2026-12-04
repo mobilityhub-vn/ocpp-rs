@@ -39,6 +39,7 @@ use ocpp_types::{
 };
 use std::{net::SocketAddr, sync::Arc};
 use tokio::{sync::mpsc, task::JoinHandle};
+use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
@@ -68,6 +69,11 @@ struct CpHandle {
 /// State shared across all per-CP axum handler invocations.
 struct ServerState {
     connections: Arc<DashMap<Uuid, ConnectionInfo>>,
+    /// Close signal of each running session, keyed by `connection_id`. Keyed by
+    /// connection, not by charge point, so a reconnect that overwrites the
+    /// routing handle cannot hide the old session from
+    /// [`OcppServer::cleanup_idle_connections`].
+    session_close: Arc<DashMap<Uuid, CancellationToken>>,
     /// Routing handles keyed by charge-point id, used by [`OcppServer::call`].
     cp_handles: Arc<DashMap<String, CpHandle>>,
     event_tx: mpsc::UnboundedSender<TransportEvent>,
@@ -81,6 +87,7 @@ struct ServerState {
 pub struct OcppServer {
     config: TransportConfig,
     connections: Arc<DashMap<Uuid, ConnectionInfo>>,
+    session_close: Arc<DashMap<Uuid, CancellationToken>>,
     cp_handles: Arc<DashMap<String, CpHandle>>,
     event_tx: mpsc::UnboundedSender<TransportEvent>,
     state: ConnectionState,
@@ -108,6 +115,7 @@ impl OcppServer {
         let server = Self {
             config,
             connections: Arc::new(DashMap::new()),
+            session_close: Arc::new(DashMap::new()),
             cp_handles: Arc::new(DashMap::new()),
             event_tx,
             state: ConnectionState::Closed,
@@ -158,6 +166,7 @@ impl OcppServer {
 
         let shared = Arc::new(ServerState {
             connections: Arc::clone(&self.connections),
+            session_close: Arc::clone(&self.session_close),
             cp_handles: Arc::clone(&self.cp_handles),
             event_tx: self.event_tx.clone(),
             config: self.config.clone(),
@@ -831,13 +840,17 @@ impl OcppServer {
     /// refreshes a connection's [`last_activity`](crate::ConnectionInfo::last_activity),
     /// so set `keep_alive_interval` to at least half the heartbeat interval the
     /// CSMS hands out in `BootNotification`, or a quiet but healthy station is
-    /// closed between two heartbeats.
+    /// closed between two heartbeats. Idleness is measured on the wall clock
+    /// (`last_activity` is a UTC timestamp), so a large forward clock step makes
+    /// every connection look idle at once.
     ///
-    /// A live session is closed by dropping its routing handle: its receive
-    /// loop then ends and runs the normal teardown (pending CSMS calls failed,
-    /// one [`TransportEvent::Disconnected`] emitted). A tracked connection with
-    /// no live session is dropped here and its `Disconnected` sent directly.
-    /// Returns the number of connections closed.
+    /// Each idle session is told to close and does so at once, even with a
+    /// CSMS-initiated call in flight: its socket is closed, its in-flight
+    /// [`call`](Self::call)s fail, and it emits exactly one
+    /// [`TransportEvent::Disconnected`] with reason `"Idle timeout"`. The close
+    /// runs on the session's own task, so it may finish just after this
+    /// returns. Returns the number of sessions told to close by this call; a
+    /// session already closing is not counted again.
     pub async fn cleanup_idle_connections(&self) -> TransportResult<usize> {
         let timeout = self.config.keep_alive_interval * 2;
         let idle: Vec<Uuid> = self
@@ -846,33 +859,37 @@ impl OcppServer {
             .filter_map(|e| e.is_idle(timeout).then_some(*e.key()))
             .collect();
 
+        let mut closed = 0;
         for id in &idle {
-            let live_cp = self
-                .cp_handles
-                .iter()
-                .find_map(|h| (h.connection_id == *id).then(|| h.key().clone()));
-            match live_cp {
-                Some(cp_id) => {
-                    // Compare-and-remove, so a reconnect that replaced the handle
-                    // in the meantime is left alone.
-                    self.cp_handles
-                        .remove_if(&cp_id, |_, h| h.connection_id == *id);
+            let close = self.session_close.get(id).map(|t| t.clone());
+            match close {
+                Some(token) => {
+                    if !token.is_cancelled() {
+                        token.cancel();
+                        closed += 1;
+                    }
                 }
+                // No running session (its task ended without tearing down):
+                // drop the stale entry. The session teardown removes its
+                // connection entry before its close signal, so an entry seen
+                // here without a signal has no teardown left to report it, and
+                // only a successful remove reports it.
                 None => {
-                    self.connections.remove(id);
-                    let _ = self.event_tx.send(TransportEvent::Disconnected {
-                        connection_id: *id,
-                        reason: "Idle timeout".to_string(),
-                    });
+                    if self.connections.remove(id).is_some() {
+                        let _ = self.event_tx.send(TransportEvent::Disconnected {
+                            connection_id: *id,
+                            reason: "Idle timeout".to_string(),
+                        });
+                        closed += 1;
+                    }
                 }
             }
         }
 
-        let removed = idle.len();
-        if removed > 0 {
-            info!("Cleaned up {} idle connections", removed);
+        if closed > 0 {
+            info!("Closing {} idle connections", closed);
         }
-        Ok(removed)
+        Ok(closed)
     }
 
     /// Basic server statistics.
@@ -1018,7 +1035,9 @@ async fn handle_cp_socket(
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<WsMessage>();
     let pending = Arc::new(PendingCallMap::new());
 
+    let close = CancellationToken::new();
     state.connections.insert(connection_id, info);
+    state.session_close.insert(connection_id, close.clone());
     state.cp_handles.insert(
         charge_point_id.clone(),
         CpHandle {
@@ -1037,9 +1056,21 @@ async fn handle_cp_socket(
     );
 
     let (mut sink, mut stream) = socket.split();
+    let mut close_reason = "Connection closed";
 
     'session: loop {
         tokio::select! {
+            // ── Close signal: idle eviction ───────────────────────────────────
+            _ = close.cancelled() => {
+                close_reason = "Idle timeout";
+                // Best effort, bounded: a hung peer must not hold the close.
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    sink.send(WsMessage::Close(None)),
+                )
+                .await;
+                break 'session;
+            }
             // ── Outbound: server-initiated CALL frames ────────────────────────
             outbound = out_rx.recv() => {
                 match outbound {
@@ -1263,10 +1294,15 @@ async fn handle_cp_socket(
         .cp_handles
         .remove_if(&charge_point_id, |_, h| h.connection_id == connection_id);
     pending.cancel_all();
+    // Remove the connection entry before the close signal: once the signal is
+    // gone, `cleanup_idle_connections` treats a remaining entry as stale and
+    // reports it itself, so the entry must already be gone by then or the
+    // station would get two `Disconnected` events.
     state.connections.remove(&connection_id);
+    state.session_close.remove(&connection_id);
     let _ = state.event_tx.send(TransportEvent::Disconnected {
         connection_id,
-        reason: "Connection closed".to_string(),
+        reason: close_reason.to_string(),
     });
     info!("ChargePoint '{}' disconnected", charge_point_id);
 }
@@ -1989,10 +2025,31 @@ mod tests {
         assert_eq!(server.connection_count(), 0);
     }
 
+    /// Wait up to `within` for the next `Disconnected` event; return its reason.
+    async fn next_disconnect(
+        events: &mut mpsc::UnboundedReceiver<TransportEvent>,
+        within: Duration,
+    ) -> Option<String> {
+        timeout(within, async {
+            loop {
+                match events.recv().await {
+                    Some(TransportEvent::Disconnected { reason, .. }) => break Some(reason),
+                    Some(_) => continue,
+                    None => break None,
+                }
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     #[tokio::test]
     async fn idle_cleanup_spares_an_active_station_and_closes_a_silent_one() {
+        // Idle window 2 × 300 ms. The station talks every ~100 ms, so a
+        // scheduler stall of up to ~500 ms still leaves it active.
         let config = TransportConfig {
-            keep_alive_interval: Duration::from_millis(100),
+            keep_alive_interval: Duration::from_millis(300),
             ..Default::default()
         };
         let (mut server, mut events) = OcppServer::new(config, Arc::new(EchoHandler));
@@ -2000,34 +2057,29 @@ mod tests {
         let addr = server.local_addr().unwrap();
         let mut ws = connect_cp(&server, addr, "CP-IDLE").await;
 
-        // Keep talking for longer than the idle window (2 × 100 ms): every
-        // frame refreshes the connection's activity, so it is not idle.
-        for _ in 0..6 {
+        // Keep talking for longer than the idle window: every frame refreshes
+        // the connection's activity, so it is not idle.
+        for _ in 0..9 {
             let call = Message::call("Heartbeat".to_string(), serde_json::json!({})).unwrap();
             ws.send(WsMsg::Text(serde_json::to_string(&call).unwrap()))
                 .await
                 .unwrap();
             let _reply = timeout(Duration::from_secs(2), ws.next()).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert_eq!(server.cleanup_idle_connections().await.unwrap(), 0);
         assert!(server.is_cp_connected("CP-IDLE"));
 
         // Go quiet past the window: the session is closed for real.
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        tokio::time::sleep(Duration::from_millis(900)).await;
         assert_eq!(server.cleanup_idle_connections().await.unwrap(), 1);
-        let closed = timeout(Duration::from_secs(2), async {
-            loop {
-                match events.recv().await {
-                    Some(TransportEvent::Disconnected { .. }) => break true,
-                    Some(_) => continue,
-                    None => break false,
-                }
-            }
-        })
-        .await
-        .unwrap_or(false);
-        assert!(closed, "the idle session ran its teardown");
+        assert_eq!(
+            next_disconnect(&mut events, Duration::from_secs(2))
+                .await
+                .as_deref(),
+            Some("Idle timeout"),
+            "the idle session ran its teardown with the eviction reason"
+        );
         assert!(!server.is_cp_connected("CP-IDLE"));
         assert_eq!(server.connection_count(), 0);
         // The station sees its socket close.
@@ -2038,6 +2090,60 @@ mod tests {
         ));
 
         server.stop().await.unwrap();
+    }
+
+    /// A station that hangs with a CSMS call in flight is closed at once, not
+    /// when the call times out, and reported exactly once however often the
+    /// host runs the cleanup.
+    #[tokio::test]
+    async fn idle_cleanup_closes_a_hung_station_with_a_call_in_flight_once() {
+        let config = TransportConfig {
+            keep_alive_interval: Duration::from_millis(100),
+            ..Default::default()
+        };
+        let (mut server, mut events) = OcppServer::new(config, Arc::new(EchoHandler));
+        server.start("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut ws = connect_cp(&server, addr, "CP-HUNG").await;
+        let server = Arc::new(server);
+
+        // The CSMS sends a call (30 s default timeout) that the station never
+        // answers.
+        let caller = {
+            let server = Arc::clone(&server);
+            tokio::spawn(async move { server.call("CP-HUNG", remote_start("TAG")).await })
+        };
+        let frame = timeout(Duration::from_secs(2), ws.next()).await.unwrap();
+        assert!(
+            matches!(frame, Some(Ok(WsMsg::Text(_)))),
+            "the CALL reached the station"
+        );
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(server.cleanup_idle_connections().await.unwrap(), 1);
+        // A second pass, as a host on a short timer would run, must not report
+        // the same session again.
+        assert_eq!(server.cleanup_idle_connections().await.unwrap(), 0);
+
+        assert_eq!(
+            next_disconnect(&mut events, Duration::from_secs(2))
+                .await
+                .as_deref(),
+            Some("Idle timeout")
+        );
+        let result = timeout(Duration::from_secs(2), caller)
+            .await
+            .expect("the in-flight call ends with the session, not at its 30 s timeout")
+            .unwrap();
+        assert!(result.is_err());
+
+        assert_eq!(server.cleanup_idle_connections().await.unwrap(), 0);
+        assert_eq!(
+            next_disconnect(&mut events, Duration::from_millis(300)).await,
+            None,
+            "exactly one Disconnected per session"
+        );
+        assert_eq!(server.connection_count(), 0);
     }
 
     #[test]

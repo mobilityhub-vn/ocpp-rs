@@ -169,7 +169,7 @@ use ocpp_types::v201::{
     UnlockStatusEnumType, UpdateFirmwareStatusEnumType, UploadLogStatusEnumType,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
@@ -1219,6 +1219,33 @@ fn ocpp_error_to_callerror_code(e: &OcppError) -> (CallErrorCode, String) {
 // ChargePoint
 // ---------------------------------------------------------------------------
 
+/// A claim on closing one transaction, held for the whole of a
+/// [`ChargePoint::stop_transaction`]; dropping it releases the claim.
+struct TransactionCloseClaim {
+    closing: Arc<std::sync::Mutex<HashSet<i32>>>,
+    transaction_id: i32,
+}
+
+impl TransactionCloseClaim {
+    /// Claim `transaction_id`, or `None` if another stop already holds it.
+    fn acquire(closing: &Arc<std::sync::Mutex<HashSet<i32>>>, transaction_id: i32) -> Option<Self> {
+        let mut set = closing.lock().unwrap_or_else(|e| e.into_inner());
+        set.insert(transaction_id).then(|| Self {
+            closing: Arc::clone(closing),
+            transaction_id,
+        })
+    }
+}
+
+impl Drop for TransactionCloseClaim {
+    fn drop(&mut self) {
+        self.closing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.transaction_id);
+    }
+}
+
 /// Per-transaction state a `V201` charge point carries across the three
 /// `TransactionEvent`s of one charging session (slice 3b, Issue #423).
 ///
@@ -1349,6 +1376,19 @@ pub struct ChargePoint {
     /// is a single protocol version for its whole life, so these never collide
     /// with any CSMS-assigned 1.6J id.
     next_v201_transaction_id: Arc<AtomicI32>,
+    /// Transactions a [`stop_transaction`](Self::stop_transaction) is closing
+    /// right now. A stop claims its transaction here before anything else, so
+    /// two stop paths racing on one transaction (a driver stop, a TxStopPoint,
+    /// `UnlockConnector`, `Reset`) cannot both close it: the second gets
+    /// `NotFound`. The claim is released when the stop returns; after a failed
+    /// stop the transaction is still open and can be stopped again.
+    closing_transactions: Arc<std::sync::Mutex<HashSet<i32>>>,
+    /// Serializes the 2.0.1 charging-start hooks ([`plug_in_cable`](Self::plug_in_cable),
+    /// [`power_path_closed`](Self::power_path_closed),
+    /// [`energy_transfer_started`](Self::energy_transfer_started)) across their
+    /// "is a transaction open on this EVSE? if not, open one" step, so two of them
+    /// racing cannot open two transactions on one EVSE.
+    v201_tx_open_lock: Arc<tokio::sync::Mutex<()>>,
     /// Deferred 2.0.1 `Reset(OnIdle)` awaiting the station going idle (slice 4c,
     /// Issue #431). The V201 `Reset` handler records the mapped [`ResetType`] here
     /// when it answers `Scheduled` (an `OnIdle` reset received mid-transaction);
@@ -1825,6 +1865,8 @@ impl ChargePoint {
             pending_v201_availability,
             command_sender,
             next_v201_transaction_id: Arc::new(AtomicI32::new(1)),
+            closing_transactions: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            v201_tx_open_lock: Arc::new(tokio::sync::Mutex::new(())),
             v201_sessions,
             v201_tx_profiles,
             v201_tx_default_profiles,
@@ -7567,6 +7609,8 @@ impl ChargePoint {
         // `emit_transaction_state_change` resolves the live transaction and
         // reports `NoTransaction` — without emitting or burning a `seqNo` — when
         // none is open, so a fall-through to the open path below is clean.
+        // Held across the check and the open below (see `v201_tx_open_lock`).
+        let _opening = self.v201_tx_open_lock.lock().await;
         let outcome = self
             .emit_transaction_state_change(
                 evse_id,
@@ -7761,6 +7805,8 @@ impl ChargePoint {
         // resolves the live transaction and reports `NoTransaction` — without
         // emitting or burning a `seqNo` — when none is open, so a fall-through to
         // the open path below is clean.
+        // Held across the check and the open below (see `v201_tx_open_lock`).
+        let _opening = self.v201_tx_open_lock.lock().await;
         let outcome = self
             .emit_transaction_state_change(
                 evse_id,
@@ -7844,6 +7890,8 @@ impl ChargePoint {
         // An open transaction advances into `Charging` (or is a redundant no-op);
         // with none open the core reports `NoTransaction` without emitting, so
         // the open path below starts clean.
+        // Held across the check and the open below (see `v201_tx_open_lock`).
+        let _opening = self.v201_tx_open_lock.lock().await;
         let outcome = self
             .emit_transaction_state_change(
                 evse_id,
@@ -8522,8 +8570,15 @@ impl ChargePoint {
     ///   Deauthorized)` each, with the connector's latest energy reading. A
     ///   session that was not authorized (a plug-opened one awaiting its token)
     ///   is not ended, since the `Authorized` condition never held. A failed close
-    ///   is logged and does not stop the others; the return value still counts
-    ///   the sessions deauthorized.
+    ///   is logged and does not stop the others, and leaves that transaction
+    ///   open (deauthorized) for [`stop_transaction`](Self::stop_transaction)
+    ///   to end with reason `DeAuthorized`; the return value still counts the
+    ///   sessions deauthorized.
+    ///
+    /// Under an `Authorized` stop point this awaits one CSMS round trip per
+    /// transaction it ends, so call it from the driver side, not from inside a
+    /// dispatcher handler, which would hold up the receive loop that delivers
+    /// the replies.
     ///
     /// No-op on the 1.6J path (which has no `V201Session`).
     pub async fn deauthorize(&self, id_tag: &str) -> usize {
@@ -8997,9 +9052,26 @@ impl ChargePoint {
             );
             let _ack = self.call(request).await?;
             *state = ChargingStateEnumType::Charging;
-            // The session is now authorized: the cable may no longer be released
-            // without first stopping the transaction (`OngoingAuthorizedTransaction`).
-            authorized.store(true, Ordering::SeqCst);
+            // Capture the authorizing idToken / groupIdToken onto the session (the
+            // `Ended` event echoes the idToken; `transaction_group_id_token` reads
+            // the group) and mark it authorized under one map write guard.
+            // `deauthorize` matches `id_tag` and clears the flag under the map
+            // read guard, so it sees the session either before (old token, not
+            // authorized) or after (this token, authorized), never a mix that
+            // would let it miss the token it revokes. From here the cable may no
+            // longer be released without first stopping the transaction
+            // (`OngoingAuthorizedTransaction`). Lock order is per-session
+            // `charging_state` → `v201_sessions`; no production path takes them
+            // the other way. A stop racing us has removed the session, leaving
+            // nothing to capture.
+            {
+                let mut sessions = self.v201_sessions.write().await;
+                if let Some(session) = sessions.get_mut(&transaction_id) {
+                    session.id_tag = id_tag.to_string();
+                    session.group_id_token = group_id_token.clone();
+                }
+                authorized.store(true, Ordering::SeqCst);
+            }
 
             info!(
                 connector_id = connector_id.value(),
@@ -9008,19 +9080,6 @@ impl ChargePoint {
                 "folded authorization onto plug-opened transaction; advanced \
                  EVConnected -> Charging (Updated, Authorized)"
             );
-        }
-
-        // Capture the authorizing idToken / groupIdToken onto the existing session
-        // so they travel with the live transaction (the `Ended` event echoes the
-        // idToken; `transaction_group_id_token` reads the group). Done after the
-        // emit, under a brief map write — a stop racing us only means the session is
-        // already gone, in which case there is nothing to capture.
-        {
-            let mut sessions = self.v201_sessions.write().await;
-            if let Some(session) = sessions.get_mut(&transaction_id) {
-                session.id_tag = id_tag.to_string();
-                session.group_id_token = group_id_token.clone();
-            }
         }
 
         // A `RequestStartTransaction` that advanced a plug-opened session still
@@ -9120,7 +9179,9 @@ impl ChargePoint {
     ///   no in-flight `Updated` can claim a number after it, then removes the
     ///   session record. A missing session (a stop racing an already-torn-down
     ///   transaction) is logged and the `Ended` event skipped rather than
-    ///   panicking — the stop path must never panic.
+    ///   panicking — the stop path must never panic. If the `Ended` CALL fails,
+    ///   the session is put back with its `seqNo` unspent, so the transaction
+    ///   stays open and a retried stop sends the same `Ended` again.
     async fn close_transaction(
         &self,
         connector_id: ConnectorId,
@@ -9181,7 +9242,17 @@ impl ChargePoint {
                     reason,
                     &v201_now(),
                 );
-                self.call(event).await?;
+                if let Err(e) = self.call(event).await {
+                    // The CSMS has no confirmed `Ended`: keep the transaction
+                    // open so a retried stop sends it again, with the same
+                    // `seqNo` (the CSMS may have received the first one).
+                    session.next_seq_no.store(seq_no, Ordering::SeqCst);
+                    self.v201_sessions
+                        .write()
+                        .await
+                        .insert(transaction_id, session);
+                    return Err(e);
+                }
             }
         }
         Ok(())
@@ -9208,6 +9279,16 @@ impl ChargePoint {
         meter_stop: i32,
         reason: Reason,
     ) -> OcppResult<()> {
+        // Claim before the lookup: a stop that finished just before us has
+        // already removed the transaction, so we find nothing; one still running
+        // holds the claim, so we do not close the transaction a second time.
+        let _claim = TransactionCloseClaim::acquire(&self.closing_transactions, transaction_id)
+            .ok_or_else(|| OcppError::NotFound {
+                resource: format!(
+                    "active transaction with ID {} (another stop is closing it)",
+                    transaction_id
+                ),
+            })?;
         let connector_id = self
             .active_transactions
             .read()
@@ -16001,6 +16082,67 @@ mod tests {
             .get(&ConnectorId::new(1).unwrap())
             .expect("connector 1");
         assert_eq!(connector.status().await, ChargePointStatus::Available);
+    }
+
+    #[tokio::test]
+    async fn concurrent_stops_close_a_transaction_once() {
+        // A TxStopPoint close racing a driver stop (or UnlockConnector, Reset):
+        // the first claims the transaction, the second gets NotFound, and the
+        // CSMS sees one Ended.
+        let (addr, mut rx) = spawn_mock_csms_capturing(transaction_event_routes()).await;
+        let cp = ChargePoint::new(tx_stop_point_v201_config(
+            addr,
+            vec![TxStartStopPointEnumType::EVConnected],
+        ))
+        .unwrap();
+        cp.connect().await.unwrap();
+        let transaction_id =
+            insert_live_v201_session_in_state(&cp, 1, ChargingStateEnumType::Charging).await;
+
+        let (unplugged, stopped) = tokio::join!(
+            cp.unplug_cable(1),
+            cp.stop_transaction(transaction_id, 0, Reason::Local),
+        );
+        assert_eq!(
+            unplugged.unwrap(),
+            TxStopPointOutcome::Ended { transaction_id }
+        );
+        assert!(matches!(stopped, Err(OcppError::NotFound { .. })));
+
+        assert_eq!(recv_transaction_event(&mut rx).await["eventType"], "Ended");
+        assert!(!saw_transaction_event(&mut rx).await, "exactly one Ended");
+        assert!(cp.active_transactions.read().await.is_empty());
+        assert!(cp.closing_transactions.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_ended_keeps_the_transaction_for_a_retry() {
+        let (addr, _rx) = spawn_mock_csms_capturing(transaction_event_routes()).await;
+        let cp = ChargePoint::new(tx_stop_point_v201_config(
+            addr,
+            vec![TxStartStopPointEnumType::EVConnected],
+        ))
+        .unwrap();
+        cp.connect().await.unwrap();
+        let transaction_id =
+            insert_live_v201_session_in_state(&cp, 1, ChargingStateEnumType::Charging).await;
+        // The CSMS link is gone, so the Ended CALL fails.
+        cp.disconnect().await.unwrap();
+
+        assert!(cp.unplug_cable(1).await.is_err());
+
+        // Still open: session back with its seqNo unspent, mapping kept, claim
+        // released, so a later stop sends the same Ended.
+        let sessions = cp.v201_sessions.read().await;
+        let session = sessions.get(&transaction_id).expect("session restored");
+        assert_eq!(session.next_seq_no.load(Ordering::SeqCst), 1);
+        drop(sessions);
+        assert!(cp
+            .active_transactions
+            .read()
+            .await
+            .contains_key(&transaction_id));
+        assert!(cp.closing_transactions.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
