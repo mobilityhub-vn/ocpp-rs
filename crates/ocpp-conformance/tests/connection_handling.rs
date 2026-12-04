@@ -11,8 +11,8 @@
 //! socket. The reference's `extract_charge_point_id` (`ocpp/charge_point.py`)
 //! is ported to `ocpp_transport::websocket::server::extract_charge_point_id`,
 //! and this suite exercises it through the crate's **public** API — the same
-//! entry point a downstream embedder of the CSMS (e.g. issue #66's charge-hub
-//! adapter) relies on. The transport crate carries its own in-crate unit
+//! entry point a downstream embedder of the CSMS (e.g. the CPO adapter of issue
+//! #66) relies on. The transport crate carries its own in-crate unit
 //! tests, but those cannot guard the item's *visibility*: pinning the contract
 //! from a separate crate keeps `extract_charge_point_id` a stable public
 //! surface, not an internal detail that could silently become private.

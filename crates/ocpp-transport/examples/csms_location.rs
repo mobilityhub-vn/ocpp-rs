@@ -6,8 +6,8 @@
 //! *itself* — a [`BootNotification`](TransportEvent::BootNotification) on connect
 //! (self-reported identity) and a [`StatusNotification`](TransportEvent::StatusNotification)
 //! per connector (availability) — into an OCPI-shaped **Location / EVSE inventory**.
-//! That is exactly what the charge-hub pure-CPO adapter does to derive OCPI
-//! Locations from OCPP telemetry.
+//! That is what a CPO adapter that embeds the CSMS does to derive OCPI Locations
+//! from OCPP telemetry.
 //!
 //! In a live deployment the events arrive on the channel returned by
 //! `OcppServer::new(config, handler)`:

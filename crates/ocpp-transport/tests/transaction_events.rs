@@ -3,7 +3,7 @@
 //! Proves that a host embedding the CSMS as a library observes the 1.6J
 //! transaction lifecycle as typed [`TransportEvent`]s on the channel returned by
 //! [`OcppServer::new`], without parsing raw frames — the event/callback surface
-//! the charge-hub pure-CPO adapter needs to synthesize Sessions / CDRs.
+//! a CPO adapter embedding the CSMS needs to synthesize Sessions / CDRs.
 //!
 //! This is the transaction twin of the connector-state
 //! `TransportEvent::StatusNotification` surface (#47): the server's per-CP

@@ -95,8 +95,8 @@ runs `cargo publish --dry-run` on every pull request, so packaging problems show
 
 ## Downstream copies
 
-The mobility-hub monorepo keeps a vendored copy of `ocpp-types` and parts of `ocpp-messages`, made by its
-`scripts/sync-ocpp-rs.sh`. The script copies these files unchanged:
+A downstream project keeps a vendored copy of `ocpp-types` and parts of `ocpp-messages`, made by a sync
+script that copies these files unchanged:
 
 - `crates/ocpp-types/src/lib.rs`, `common.rs`, `error.rs`, `message.rs`, `v16j.rs`
 - `crates/ocpp-messages/src/v16j.rs`, `validation.rs`

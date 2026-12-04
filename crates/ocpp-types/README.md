@@ -46,7 +46,7 @@ Request and response payload structs (`BootNotificationRequest` and so on) are i
 ## Notes
 
 - 1.6J and 2.0.1 are both always compiled; the crate has no Cargo features.
-- The mobility-hub monorepo keeps a copy of `src/{lib,common,error,message,v16j}.rs`. A change to these
+- A downstream project keeps a copy of `src/{lib,common,error,message,v16j}.rs`. A change to these
   files belongs in the CHANGELOG; see [RELEASING.md](../../RELEASING.md).
 
 Back to the [ocpp-rs README](../../README.md). MIT licensed.

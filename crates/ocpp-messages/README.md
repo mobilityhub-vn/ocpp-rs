@@ -57,7 +57,7 @@ let response_payload = dispatcher.dispatch(&call).await?; // {"currentTime": "..
 - 1.6J schemas are JSON Schema draft-04 and 2.0.1 schemas are draft-06; the validator detects the draft per
   schema.
 - The crate has no Cargo features. Both versions are always compiled.
-- The mobility-hub monorepo keeps a copy of `src/v16j.rs` and `src/validation.rs`; see
+- A downstream project keeps a copy of `src/v16j.rs` and `src/validation.rs`; see
   [RELEASING.md](../../RELEASING.md).
 
 Back to the [ocpp-rs README](../../README.md). MIT licensed.

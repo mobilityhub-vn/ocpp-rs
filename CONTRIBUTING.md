@@ -89,7 +89,7 @@ private item fails the build. Doc examples that cannot run (they need a socket o
 - Add or update tests with the change. A behavior change needs a test that fails without it.
 - Add a line to the `[Unreleased]` section of [CHANGELOG.md](CHANGELOG.md) for a change a user can see.
   If you touch `crates/ocpp-types/src/{lib,common,error,message,v16j}.rs` or
-  `crates/ocpp-messages/src/{v16j,validation}.rs`, say so in the entry: the mobility-hub monorepo keeps a
+  `crates/ocpp-messages/src/{v16j,validation}.rs`, say so in the entry: a downstream project keeps a
   copy of those files.
 
 ## Commit and title style

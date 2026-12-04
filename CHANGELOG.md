@@ -28,6 +28,9 @@ The first release on crates.io. The code is the same as 1.0.0.
 
 - The install snippets in the READMEs use crates.io versions (`mobilityhub-ocpp-transport = "1.0"`). A git
   dependency on a tag still works; 1.0.0 exists only as the git tag `v1.0.0`.
+- The 2.0.1 simulator's default `SecurityCtrlr.OrganizationName` is `ocpp-rs` (it named another product).
+  Test fixtures use `com.example` vendor ids, links point at `mobilityhub-vn/ocpp-rs`, and comments and
+  READMEs no longer name projects outside this repository.
 
 ## [1.0.0] - 2026-12-05
 
@@ -468,8 +471,8 @@ The full list, with reasons, is in the [README](README.md#known-limitations). In
 
 ### Notes for downstream copies
 
-The mobility-hub monorepo vendors `ocpp-types` and parts of `ocpp-messages` through its
-`scripts/sync-ocpp-rs.sh`. The files it copies are `crates/ocpp-types/src/{lib,common,error,message,v16j}.rs`
+A downstream project vendors `ocpp-types` and parts of `ocpp-messages` with a sync script. The files it
+copies are `crates/ocpp-types/src/{lib,common,error,message,v16j}.rs`
 and `crates/ocpp-messages/src/{v16j,validation}.rs`; the package rename to `mobilityhub-ocpp-*` moves none
 of them. Changes in those files that a copy will see when it
 syncs to 1.0.0, from the history of those paths:
@@ -488,7 +491,7 @@ syncs to 1.0.0, from the history of those paths:
   `OcppVersion`, `MessageType`, `Message`, `RawMessage`, `CallErrorCode`, `OcppError` and
   `SchemaKeyword`; in `v16j.rs`, `GetInstalledCertificateIdsResponse::certificate_hash_data` (was
   `certificate_hash_data_chain`), `Option<i32>` request ids on the two status notifications and a required
-  `FirmwareType::signature`. None of these names is used in the monorepo outside the copied files.
+  `FirmwareType::signature`. None of these names is used in that copy outside the copied files.
 
 To list every commit that touched the copied paths since the last sync, run
 `git log --oneline <last-synced-commit>..v1.0.0 -- crates/ocpp-types/src crates/ocpp-messages/src/v16j.rs crates/ocpp-messages/src/validation.rs`.

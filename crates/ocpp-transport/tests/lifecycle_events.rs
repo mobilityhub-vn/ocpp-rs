@@ -1,6 +1,6 @@
 //! BootNotification / MeterValues transport events (Issue #345).
 //!
-//! Extends the charge-hub embeddable-CSMS event surface (#66) with the two CP→CSMS
+//! Extends the embeddable-CSMS event surface (#66) with the two CP→CSMS
 //! lifecycle signals that the transaction bookends (#344) left unmodeled: a
 //! `BootNotification` on connect (for Location / EVSE inventory synthesis) and the
 //! periodic `MeterValues` a CP sends during a transaction (for sub-session energy
