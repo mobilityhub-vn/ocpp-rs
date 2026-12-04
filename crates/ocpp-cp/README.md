@@ -1,0 +1,66 @@
+# ocpp-cp
+
+A Charge Point simulator for [ocpp-rs](../../README.md), speaking OCPP 1.6J or OCPP 2.0.1. Use it to test a
+CSMS in development and CI. It is not meant to run on real charging hardware.
+
+## What is in it
+
+- **`ChargePoint`**: `new(config)`, `start()` (initialize connectors, connect, boot), `connect()`, `disconnect()`,
+  `stop()`, `is_connected()`, `registration_status()`. `on(handler)` and `after(hook)` replace or extend the
+  default handlers. `call(request)` sends a typed CALL to the CSMS. `take_event_receiver()` gives a stream of
+  `ChargePointEvent`s.
+- **`ChargePointConfig`**: identity (`charge_point_id`, `central_system_url`, `vendor_info`),
+  `connector_count`, intervals, `validate_payloads` (default on), fault injection for diagnostics, log,
+  firmware and unlock outcomes, `tx_start_points` and `tx_stop_points` (2.0.1). `for_version(OcppVersion::V201)`
+  gives a default config that offers the `ocpp2.0.1` subprotocol. The simulator connects to
+  `<central_system_url>/ocpp/<charge_point_id>`.
+- **Driving a session**: `authorize(id_tag)`, `start_transaction(connector, id_tag, meter_start)`,
+  `stop_transaction(transaction_id, meter_stop, reason)`, `plug_in` / `plug_out`, `set_fault` / `clear_fault`.
+  On a 2.0.1 station these send `TransactionEvent` messages.
+- **2.0.1 hooks**: `plug_in_cable(evse_id)`, `power_path_closed(evse_id)`, `energy_transfer_started(evse_id)`,
+  `unplug_cable(evse_id)` and `deauthorize(id_tag)` model the physical and authorization events that start
+  and stop a transaction under the configured `TxStartPoint` and `TxStopPoint`. Further `request_*` methods
+  originate CP-initiated messages (certificates, charging needs, security events, `DataTransfer`).
+- **Handled CSMS commands**: for 1.6J the core, reservation, smart charging, local list, firmware,
+  diagnostics and trigger commands; for 2.0.1 the handlers listed in the [CHANGELOG](../../CHANGELOG.md).
+- **Modules**: `auth_cache`, `local_list`, `charging_profiles`, `composite`, `connector`, `state_machine`,
+  and `v201_*` stores for the device model, certificates, display messages, firmware and so on.
+
+## Use
+
+```toml
+ocpp-cp = { git = "https://github.com/mobilityhub-vn/ocpp-rs", tag = "v1.0.0" }
+```
+
+```rust,ignore
+use ocpp_cp::{ChargePoint, ChargePointConfig};
+use ocpp_types::{common::Reason, ConnectorId};
+
+let config = ChargePointConfig {
+    charge_point_id: "CP001".to_string(),
+    central_system_url: "ws://127.0.0.1:9000".to_string(),
+    ..ChargePointConfig::default() // OCPP 1.6J; use ChargePointConfig::for_version(OcppVersion::V201) for 2.0.1
+};
+let cp = ChargePoint::new(config)?;
+cp.connect().await?; // opens the WebSocket and runs BootNotification
+
+let connector = ConnectorId::new(1)?;
+cp.authorize("TAG_001").await?;
+let tx = cp.start_transaction(connector, "TAG_001", 0).await?;
+cp.stop_transaction(tx, 1_000, Reason::Local).await?;
+cp.disconnect().await?;
+```
+
+Example: `cargo run -p ocpp-cp --example charge_point -- --url ws://127.0.0.1:9000 --id CP001 --version 1.6`
+(or `--version 2.0.1`) against the demo CSMS.
+
+## Limits
+
+- One connector per EVSE: `evseId` equals `connectorId`.
+- No automatic reconnect: `auto_reconnect`, `connection_retry_interval` and `max_connection_retries` exist in
+  the config but are not read in 1.0. Call `connect()` again.
+- `DataSigned` and `ParkingBayOccupancy` start points, and the `PowerPathClosed`, `EnergyTransfer`,
+  `DataSigned` and `ParkingBayOccupancy` stop points, are accepted but not acted on.
+- `SetMonitoringBase` is stored but changes nothing; `HardWiredOnly` is answered `NotSupported`.
+
+Back to the [ocpp-rs README](../../README.md). MIT licensed.
