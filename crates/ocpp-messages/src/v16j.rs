@@ -1072,12 +1072,17 @@ impl OcppAction for GetInstalledCertificateIdsRequest {
 pub struct GetInstalledCertificateIdsResponse {
     /// Whether one or more certificates were found
     pub status: GetInstalledCertificatesStatus,
-    /// Hash data of each installed certificate (absent when status is NotFound)
+    /// Hash data of each installed certificate (absent when status is NotFound).
+    ///
+    /// The wire key is `certificateHashData` (security whitepaper edition 2 §5.8
+    /// and the bundled `GetInstalledCertificateIdsResponse` schema, which sets
+    /// `additionalProperties: false`). `certificateHashDataChain` is the OCPP 2.0.1
+    /// spelling and is **not** valid on a 1.6J link.
     #[serde(
-        rename = "certificateHashDataChain",
+        rename = "certificateHashData",
         skip_serializing_if = "Option::is_none"
     )]
-    pub certificate_hash_data_chain: Option<Vec<CertificateHashData>>,
+    pub certificate_hash_data: Option<Vec<CertificateHashData>>,
 }
 
 impl OcppAction for GetInstalledCertificateIdsResponse {
@@ -1165,9 +1170,13 @@ impl OcppResponse for InstallCertificateResponse {}
 pub struct LogStatusNotificationRequest {
     /// Current upload status
     pub status: UploadLogStatus,
-    /// The request ID from the original GetLog request
-    #[serde(rename = "requestId")]
-    pub request_id: i32,
+    /// The request ID from the original GetLog request.
+    ///
+    /// Optional (security whitepaper edition 2 §5.13, N01.FR.12): it is omitted
+    /// only when the message was triggered by an `ExtendedTriggerMessage` while
+    /// no log upload is ongoing (status `Idle`).
+    #[serde(rename = "requestId", skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<i32>,
 }
 
 impl OcppAction for LogStatusNotificationRequest {
@@ -1246,9 +1255,13 @@ impl OcppResponse for SignCertificateResponse {}
 pub struct SignedFirmwareStatusNotificationRequest {
     /// Current firmware update status (including security-extension variants)
     pub status: FirmwareStatus,
-    /// The request ID from the original SignedUpdateFirmware request
-    #[serde(rename = "requestId")]
-    pub request_id: i32,
+    /// The request ID from the original SignedUpdateFirmware request.
+    ///
+    /// Optional (security whitepaper edition 2 §5.19, L01.FR.21): it is omitted
+    /// only when the message was triggered by an `ExtendedTriggerMessage` while
+    /// no firmware update is ongoing (status `Idle`).
+    #[serde(rename = "requestId", skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<i32>,
 }
 
 impl OcppAction for SignedFirmwareStatusNotificationRequest {
@@ -1800,7 +1813,7 @@ mod tests {
 
         let resp_with_chain = GetInstalledCertificateIdsResponse {
             status: GetInstalledCertificatesStatus::Accepted,
-            certificate_hash_data_chain: Some(vec![CertificateHashData {
+            certificate_hash_data: Some(vec![CertificateHashData {
                 hash_algorithm: HashAlgorithmType::Sha256,
                 issuer_name_hash: "h1".to_string(),
                 issuer_key_hash: "h2".to_string(),
@@ -1808,16 +1821,17 @@ mod tests {
             }]),
         };
         let json = serde_json::to_string(&resp_with_chain).unwrap();
-        assert!(json.contains("certificateHashDataChain"));
+        assert!(json.contains("\"certificateHashData\""));
+        assert!(!json.contains("certificateHashDataChain"));
         let d: GetInstalledCertificateIdsResponse = serde_json::from_str(&json).unwrap();
         assert_eq!(resp_with_chain, d);
 
         let resp_not_found = GetInstalledCertificateIdsResponse {
             status: GetInstalledCertificatesStatus::NotFound,
-            certificate_hash_data_chain: None,
+            certificate_hash_data: None,
         };
         let json = serde_json::to_string(&resp_not_found).unwrap();
-        assert!(!json.contains("certificateHashDataChain"));
+        assert!(!json.contains("certificateHashData"));
         let d: GetInstalledCertificateIdsResponse = serde_json::from_str(&json).unwrap();
         assert_eq!(resp_not_found, d);
     }
@@ -1891,12 +1905,22 @@ mod tests {
     fn test_log_status_notification() {
         let req = LogStatusNotificationRequest {
             status: UploadLogStatus::Uploaded,
-            request_id: 7,
+            request_id: Some(7),
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(json.contains("requestId"));
         let d: LogStatusNotificationRequest = serde_json::from_str(&json).unwrap();
         assert_eq!(req, d);
+
+        // requestId is optional: an Idle report triggered with no upload omits it.
+        let idle = LogStatusNotificationRequest {
+            status: UploadLogStatus::Idle,
+            request_id: None,
+        };
+        let json = serde_json::to_string(&idle).unwrap();
+        assert_eq!(json, r#"{"status":"Idle"}"#);
+        let d: LogStatusNotificationRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(idle, d);
 
         let resp = LogStatusNotificationResponse {};
         let json = serde_json::to_string(&resp).unwrap();
@@ -1953,13 +1977,23 @@ mod tests {
     fn test_signed_firmware_status_notification() {
         let req = SignedFirmwareStatusNotificationRequest {
             status: FirmwareStatus::SignatureVerified,
-            request_id: 99,
+            request_id: Some(99),
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(json.contains("SignatureVerified"));
         assert!(json.contains("requestId"));
         let d: SignedFirmwareStatusNotificationRequest = serde_json::from_str(&json).unwrap();
         assert_eq!(req, d);
+
+        // requestId is optional: an Idle report triggered with no update omits it.
+        let idle = SignedFirmwareStatusNotificationRequest {
+            status: FirmwareStatus::Idle,
+            request_id: None,
+        };
+        let json = serde_json::to_string(&idle).unwrap();
+        assert_eq!(json, r#"{"status":"Idle"}"#);
+        let d: SignedFirmwareStatusNotificationRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(idle, d);
 
         let resp = SignedFirmwareStatusNotificationResponse {};
         let json = serde_json::to_string(&resp).unwrap();
@@ -1976,7 +2010,7 @@ mod tests {
                 signing_certificate: "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----"
                     .to_string(),
                 install_date_time: None,
-                signature: Some("base64sig==".to_string()),
+                signature: "base64sig==".to_string(),
             },
             retries: None,
             retry_interval: None,

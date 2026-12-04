@@ -808,9 +808,14 @@ pub struct FirmwareType {
     /// Date and time at which the Charge Point must install the firmware (optional)
     #[serde(rename = "installDateTime", skip_serializing_if = "Option::is_none")]
     pub install_date_time: Option<DateTime<Utc>>,
-    /// Base64-encoded firmware signature (optional)
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub signature: Option<String>,
+    /// Base64-encoded firmware signature.
+    ///
+    /// **Required** by the security whitepaper edition 2 (§6.7 `FirmwareType`:
+    /// `signature` is `string[0..800]`, cardinality 1..1) and by the
+    /// `SignedUpdateFirmware` JSON schema; an empty string is valid on the wire
+    /// and is how a manufacturer says "no signature" — the Charge Point then ends
+    /// the update in `InvalidSignature`.
+    pub signature: String,
 }
 
 impl std::fmt::Display for ChargePointErrorCode {
@@ -1135,7 +1140,7 @@ mod tests {
             signing_certificate: "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----"
                 .to_string(),
             install_date_time: Some(Utc.with_ymd_and_hms(2024, 6, 1, 14, 0, 0).unwrap()),
-            signature: Some("base64signature==".to_string()),
+            signature: "base64signature==".to_string(),
         };
         let json = serde_json::to_string(&firmware).unwrap();
         assert!(json.contains("retrieveDateTime"));
@@ -1150,11 +1155,14 @@ mod tests {
             retrieve_date_time: Utc.with_ymd_and_hms(2024, 6, 1, 12, 0, 0).unwrap(),
             signing_certificate: "CERT".to_string(),
             install_date_time: None,
-            signature: None,
+            signature: String::new(),
         };
         let json = serde_json::to_string(&minimal).unwrap();
         assert!(!json.contains("installDateTime"));
-        assert!(!json.contains("signature"));
+        assert!(
+            json.contains("\"signature\":\"\""),
+            "the signature is required on the wire, even when empty"
+        );
         let deserialized: FirmwareType = serde_json::from_str(&json).unwrap();
         assert_eq!(minimal, deserialized);
     }
