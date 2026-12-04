@@ -319,6 +319,19 @@ async fn outbound_calls_are_validated_with_the_stations_version() {
         "expected NotSupported, got {err:?}"
     );
 
+    // The 1.6J helpers refuse a 2.0.1 station outright, even for a command
+    // whose name 2.0.1 kept with another shape (`Reset`).
+    let err = server
+        .reset("CS-B", ocpp_types::v16j::ResetType::Hard)
+        .await
+        .unwrap_err();
+    match err {
+        OcppError::NotSupported { feature } => {
+            assert!(feature.contains("2.0.1"), "{feature}")
+        }
+        other => panic!("expected NotSupported, got {other:?}"),
+    }
+
     server.stop().await.unwrap();
 }
 

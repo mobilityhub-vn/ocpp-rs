@@ -396,6 +396,29 @@ impl OcppServer {
         serde_json::from_value::<Req::Response>(payload).map_err(OcppError::from)
     }
 
+    /// [`call`](Self::call) for the OCPP 1.6J command helpers below: a station
+    /// known to speak 2.0.1 is refused with [`OcppError::NotSupported`] before
+    /// anything is sent, as 2.0.1 renamed or reshaped these commands. Send a
+    /// 2.0.1 station its commands with `call` and the
+    /// [`ocpp_messages::v201`] request types.
+    async fn call_v16j<Req: OcppAction>(
+        &self,
+        cp_id: &str,
+        request: Req,
+    ) -> OcppResult<Req::Response> {
+        let version = self.cp_handles.get(cp_id).and_then(|h| h.ocpp_version);
+        if let Some(version) = version.filter(|v| *v != OcppVersion::V16J) {
+            return Err(OcppError::NotSupported {
+                feature: format!(
+                    "{} is an OCPP 1.6J command and '{cp_id}' speaks OCPP {version}; \
+                     send it the {version} request with OcppServer::call",
+                    Req::ACTION_NAME
+                ),
+            });
+        }
+        self.call(cp_id, request).await
+    }
+
     /// Send a `Reset` command (Soft or Hard) to a connected charge point and
     /// return the CP's [`ResetStatus`].
     ///
@@ -409,7 +432,7 @@ impl OcppServer {
     /// Hard) then runs CP-side. Surfaces the same errors as [`call`](Self::call)
     /// (e.g. [`OcppError::CpNotConnected`], [`OcppError::Timeout`]).
     pub async fn reset(&self, cp_id: &str, reset_type: ResetType) -> OcppResult<ResetStatus> {
-        let response = self.call(cp_id, ResetRequest { reset_type }).await?;
+        let response = self.call_v16j(cp_id, ResetRequest { reset_type }).await?;
         Ok(response.status)
     }
 
@@ -431,7 +454,7 @@ impl OcppServer {
         connector_id: Option<u32>,
     ) -> OcppResult<RemoteStartStopStatus> {
         let resp = self
-            .call(
+            .call_v16j(
                 cp_id,
                 RemoteStartTransactionRequest {
                     connector_id,
@@ -458,7 +481,7 @@ impl OcppServer {
         transaction_id: i32,
     ) -> OcppResult<RemoteStartStopStatus> {
         let resp = self
-            .call(cp_id, RemoteStopTransactionRequest { transaction_id })
+            .call_v16j(cp_id, RemoteStopTransactionRequest { transaction_id })
             .await?;
         Ok(resp.status)
     }
@@ -481,7 +504,7 @@ impl OcppServer {
         connector_id: u32,
     ) -> OcppResult<UnlockStatus> {
         let resp = self
-            .call(cp_id, UnlockConnectorRequest { connector_id })
+            .call_v16j(cp_id, UnlockConnectorRequest { connector_id })
             .await?;
         Ok(resp.status)
     }
@@ -506,7 +529,7 @@ impl OcppServer {
         cp_id: &str,
         keys: Option<Vec<String>>,
     ) -> OcppResult<GetConfigurationResponse> {
-        self.call(cp_id, GetConfigurationRequest { key: keys })
+        self.call_v16j(cp_id, GetConfigurationRequest { key: keys })
             .await
     }
 
@@ -525,7 +548,7 @@ impl OcppServer {
         value: impl Into<String>,
     ) -> OcppResult<ConfigurationStatus> {
         let resp = self
-            .call(
+            .call_v16j(
                 cp_id,
                 ChangeConfigurationRequest {
                     key: key.into(),
@@ -557,7 +580,7 @@ impl OcppServer {
         connector_id: Option<i32>,
     ) -> OcppResult<TriggerMessageStatus> {
         let resp = self
-            .call(
+            .call_v16j(
                 cp_id,
                 TriggerMessageRequest {
                     requested_message,
@@ -581,7 +604,7 @@ impl OcppServer {
     /// Errors propagate from [`call`](Self::call) (e.g.
     /// [`OcppError::CpNotConnected`], [`OcppError::Timeout`]).
     pub async fn clear_cache(&self, cp_id: &str) -> OcppResult<ClearCacheStatus> {
-        let resp = self.call(cp_id, ClearCacheRequest {}).await?;
+        let resp = self.call_v16j(cp_id, ClearCacheRequest {}).await?;
         Ok(resp.status)
     }
 
@@ -598,7 +621,7 @@ impl OcppServer {
     /// the `listVersion` of the last accepted [`send_local_list`](Self::send_local_list).
     /// Errors propagate from [`call`](Self::call).
     pub async fn get_local_list_version(&self, cp_id: &str) -> OcppResult<i32> {
-        let resp = self.call(cp_id, GetLocalListVersionRequest {}).await?;
+        let resp = self.call_v16j(cp_id, GetLocalListVersionRequest {}).await?;
         Ok(resp.list_version)
     }
 
@@ -624,7 +647,7 @@ impl OcppServer {
         local_authorization_list: Vec<AuthorizationData>,
     ) -> OcppResult<UpdateStatus> {
         let resp = self
-            .call(
+            .call_v16j(
                 cp_id,
                 SendLocalListRequest {
                     list_version,
@@ -660,7 +683,7 @@ impl OcppServer {
         parent_id_tag: Option<String>,
     ) -> OcppResult<ReservationStatus> {
         let resp = self
-            .call(
+            .call_v16j(
                 cp_id,
                 ReserveNowRequest {
                     connector_id,
@@ -687,7 +710,7 @@ impl OcppServer {
         reservation_id: i32,
     ) -> OcppResult<CancelReservationStatus> {
         let resp = self
-            .call(cp_id, CancelReservationRequest { reservation_id })
+            .call_v16j(cp_id, CancelReservationRequest { reservation_id })
             .await?;
         Ok(resp.status)
     }
@@ -711,7 +734,7 @@ impl OcppServer {
         cs_charging_profiles: ChargingProfile,
     ) -> OcppResult<ChargingProfileStatus> {
         let resp = self
-            .call(
+            .call_v16j(
                 cp_id,
                 SetChargingProfileRequest {
                     connector_id,
@@ -739,7 +762,7 @@ impl OcppServer {
         stack_level: Option<i32>,
     ) -> OcppResult<ClearChargingProfileStatus> {
         let resp = self
-            .call(
+            .call_v16j(
                 cp_id,
                 ClearChargingProfileRequest {
                     id,
@@ -770,7 +793,7 @@ impl OcppServer {
         duration: i32,
         charging_rate_unit: Option<ChargingRateUnitType>,
     ) -> OcppResult<GetCompositeScheduleResponse> {
-        self.call(
+        self.call_v16j(
             cp_id,
             GetCompositeScheduleRequest {
                 connector_id,
@@ -806,7 +829,7 @@ impl OcppServer {
         start_time: Option<DateTime<Utc>>,
         stop_time: Option<DateTime<Utc>>,
     ) -> OcppResult<GetDiagnosticsResponse> {
-        self.call(
+        self.call_v16j(
             cp_id,
             GetDiagnosticsRequest {
                 location: location.into(),
@@ -843,7 +866,7 @@ impl OcppServer {
         retries: Option<i32>,
         retry_interval: Option<i32>,
     ) -> OcppResult<UpdateFirmwareResponse> {
-        self.call(
+        self.call_v16j(
             cp_id,
             UpdateFirmwareRequest {
                 location: location.into(),
