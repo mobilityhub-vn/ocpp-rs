@@ -19,6 +19,12 @@ git tag and a GitHub Release; the crates are not published on crates.io (see [RE
 
 #### Framing and types (`ocpp-types`)
 
+- Frames go on the wire as OCPP-J arrays: `[2, uniqueId, action, payload]`, `[3, uniqueId, payload]` and
+  `[4, uniqueId, errorCode, errorDescription, errorDetails]`, decoded by their MessageTypeId. A CALLERROR
+  without its trailing details is read with `{}`; any other shape is refused.
+- The OCPP 2.0.1 RPC error codes `RpcFrameworkError` and `MessageTypeNotSupported`.
+- `OcppVersion::subprotocol()` and `OcppVersion::from_subprotocol()` map a version to and from its
+  WebSocket subprotocol (`ocpp1.6`, `ocpp2.0.1`).
 - The OCPP-J envelope: CALL, CALLRESULT and CALLERROR frames, the full set of CALLERROR codes, and the
   `OcppError` type with a default description for every code (#379). Inbound CALLERROR frames are
   decoded by their message-type discriminator (#321), and a CALLERROR with an out-of-spec error code
@@ -62,6 +68,10 @@ git tag and a GitHub Release; the crates are not published on crates.io (see [RE
   response (#388, #393), and a distinction between `NotImplemented` and `NotSupported` for unrouted
   actions, with the negotiated version in the cause (#276, #405). Outgoing CALLRESULTs are validated
   before they leave the dispatcher (#335). 2.0.1 CALLs route through the same dispatcher (#259).
+- Handlers that know which station is calling: `ActionDispatcher::on_with_context` and
+  `after_with_context` receive a `CallContext` (unique id, charge point id, connection id, OCPP version)
+  beside the request; `dispatch_with_context` supplies it. `SchemaValidator::for_version` and
+  `SchemaValidator::ocpp_version` name a validator's version.
 
 #### Transport server and client (`ocpp-transport`)
 
@@ -76,6 +86,15 @@ git tag and a GitHub Release; the crates are not published on crates.io (see [RE
 - `WebSocketClient` and the pending-call map that correlates a CALL with its response; a timed-out call
   removes its own pending entry (#10, #323). The server tears down a session without evicting a newer
   session of the same charge point (#50).
+- One listener for 1.6J and 2.0.1 stations: `central_system_service_dual` and `VersionRouter` answer each
+  station with the handlers and schemas of the version it negotiated. `OcppServer::with_validator` keeps
+  one validator per version, and `call()` validates a command with the addressed station's.
+- `MessageHandler::handle_message_from` with a `MessageContext` (connection id, charge point id,
+  subprotocol, version): the server passes it for every inbound CALL. The default forwards to
+  `handle_message`.
+- A malformed inbound CALL that still carries a message id is answered with a CALLERROR,
+  `RpcFrameworkError` or `MessageTypeNotSupported` on 2.0.1 and `FormationViolation` or `GenericError` on
+  1.6J, by the server and the client alike. A malformed CALLRESULT or CALLERROR is not answered.
 
 #### CSMS builders and events (`ocpp-transport`)
 
@@ -83,9 +102,20 @@ git tag and a GitHub Release; the crates are not published on crates.io (see [RE
   `central_system_server`, `central_system_service` (#40, #386, #389) and the `_v201` counterparts (#343).
   They answer `BootNotification`, `Heartbeat` and `StatusNotification` (and `TransactionEvent` for
   2.0.1), attach the schema validators, and leave authorization and transaction policy to you.
-- The `TransportEvent` stream for hosts that embed the CSMS: `Connected`, `Disconnected`,
-  `MessageReceived`, and, for 1.6J stations, `StatusNotification` (#47), `TransactionStarted`,
-  `TransactionStopped` (#66), `MeterValues` and `BootNotification` (#345).
+- The builders also acknowledge every station-initiated notification and report: on 1.6J `MeterValues`,
+  `DiagnosticsStatusNotification`, `FirmwareStatusNotification`, `LogStatusNotification`,
+  `SecurityEventNotification` and `SignedFirmwareStatusNotification`; on 2.0.1 `MeterValues`, the
+  firmware, log and security notifications, `NotifyEvent`, `NotifyReport`, `NotifyMonitoringReport`,
+  `NotifyDisplayMessages`, `NotifyCustomerInformation`, `ReportChargingProfiles`,
+  `ReservationStatusUpdate`, `NotifyChargingLimit`, `ClearedChargingLimit` and `NotifyEVChargingSchedule`.
+  `DataTransfer` is answered `UnknownVendorId`. `Authorize`, certificate signing and `NotifyEVChargingNeeds`
+  stay with the host.
+- The `TransportEvent` stream for hosts that embed the CSMS: `Connected` (with the charge point id, the
+  negotiated version and the peer address), `Disconnected`, `MessageReceived`; for 1.6J stations
+  `StatusNotification` (#47), `TransactionStarted`, `TransactionStopped` (#66), `MeterValues` and
+  `BootNotification` (#345); for 2.0.1 stations `BootNotificationV201`, `StatusNotificationV201`,
+  `TransactionEventV201` and `MeterValuesV201`, each carrying the whole request. A typed event is sent
+  only after the handler accepted the CALL.
 - Runnable examples `csms_cdr` (a charge detail record from a start and stop pair, #344) and
   `csms_location` (a location and EVSE inventory from boot and status events, #348); a demo `csms`
   example and a Dockerfile that runs it.
@@ -225,6 +255,12 @@ The simulator speaks 2.0.1 when configured with `ChargePointConfig::for_version(
   remote commands, reservations, smart charging, local list, firmware, diagnostics and `TriggerMessage`
   suites, a wire-level CALLERROR test over a real socket (#401), and the 2.0.1 boot handshake and routing
   (#422, #403).
+- A 2.0.1 session end to end (`v201_cp_session_e2e`): `Authorize`, a local transaction, a
+  `RequestStartTransaction` from the CSMS, and a `SetVariables` / `GetVariables` round trip that changes
+  what the station does. The 1.6J security extension end to end (`security_extension`).
+- `ocpp-transport`'s `dual_version` suite: one listener serving both versions, frames typed by hand as
+  another vendor's station sends them (the OCPP-J specification's own example), malformed frames, and
+  outbound validation by the station's version.
 
 #### CI and repository
 
@@ -238,8 +274,29 @@ The simulator speaks 2.0.1 when configured with `ChargePointConfig::for_version(
 ### Changed
 
 - The workspace version is 1.0.0 and the repository URLs point at `mobilityhub-vn/ocpp-rs`.
-- `ChargePointConfig` has a new field, `tx_stop_points`. Code that builds `ChargePointConfig` with a
-  struct literal and no `..Default::default()` must add it.
+- The configuration structs `ChargePointConfig`, `TransportConfig`, `CentralSystemConfig` and
+  `CentralSystemConfigV201` are `#[non_exhaustive]`, so later 1.x releases can add settings. Outside their
+  crate, build them from `default()` (or `ChargePointConfig::for_version`) and assign the fields you need;
+  a struct literal, even with `..Default::default()`, no longer compiles. `ChargePointConfig` has a new
+  field, `tx_stop_points`.
+- The enums that later protocol work will extend are `#[non_exhaustive]`: `OcppVersion`, `MessageType`,
+  `Message`, `RawMessage`, `CallErrorCode`, `OcppError`, `SchemaKeyword`, `TransportEvent`,
+  `TransportError`, `ChargePointEvent`, `ChargePointError`, `ErrorSeverity`, `ErrorCategory` and the
+  simulator's outcome enums. A `match` on one of them outside its crate needs a wildcard arm. OCPP 2.1 is
+  planned for 1.1 and can then arrive without a breaking release.
+- `ConnectionInfo`, `MessageContext` and `CallContext` are `#[non_exhaustive]`.
+- `central_system_server` and `central_system_server_v201` (and the `_service` builders) accept only
+  their own version's subprotocol, so a station of the other version is refused in the handshake instead
+  of being misread. Use `central_system_service_dual` to serve both.
+- The 1.6J command helpers on `OcppServer` (`reset`, `remote_start_transaction`, ...) answer
+  `NotSupported` for a station that negotiated 2.0.1; send it the `ocpp_messages::v201` request with
+  `call()`.
+- `ActionDispatcher::ocpp_version()` returns `Option<OcppVersion>` and `SchemaValidator::ocpp_version()`
+  returns `OcppVersion`, instead of version strings.
+- `MessageSerializer` takes an `OcppVersion` instead of a version string, and `SerializationRules` keeps
+  only the setting it applies, `max_message_size` (build it with `with_max_message_size`). Its payload
+  helpers no longer take a version.
+- `ChargePoint::new` refuses a `protocol_version` other than 1.6J and 2.0.1.
 - `ChargePointConfig::tx_start_points` and `tx_stop_points` are the sets the station starts with: they seed
   the device-model variables `TxCtrlr.TxStartPoint` and `TxCtrlr.TxStopPoint`, and the station acts on the
   live value, which a CSMS can change.
@@ -254,10 +311,10 @@ The simulator speaks 2.0.1 when configured with `ChargePointConfig::for_version(
 - Every crate has `readme = "README.md"` and inherits `publish = false` from the workspace.
 - `ocpp_transport::OcppServer` is re-exported at the crate root (it was reachable only as
   `ocpp_transport::server::OcppServer`).
-- The reserved fields are documented as such: `TransportEvent::MessageSent` and `TransportEvent::Error`
-  (not emitted in 1.0), and `ChargePointConfig::{auto_reconnect, connection_retry_interval,
-  max_connection_retries}` (not read in 1.0). `TransportEvent::Connected::remote_addr` is documented as
-  the charge point id on the server side.
+- The reserved fields are documented as such: `ChargePointConfig::{auto_reconnect,
+  connection_retry_interval, max_connection_retries}` (not read in 1.0).
+  `TransportEvent::Connected::remote_addr` is the peer's IP address and port on the server side and the
+  URL on the client side.
 - The `Dockerfile` builds and runs the demo CSMS example instead of the conformance crate.
 - Documentation of the 2.0.1 `TriggerMessage` behavior now matches the emit wiring (#590, from PR #604).
 - Documentation of `SetMonitoringBase`: the selected base is stored but inert for a station that models
@@ -280,11 +337,25 @@ The simulator speaks 2.0.1 when configured with `ChargePointConfig::for_version(
   `ocpp-types` and `ocpp-messages`, and `client`, `server`, `tls` and `compression` on `ocpp-transport`.
   1.0 has no Cargo features; remove them from any `features = [...]` list or `default-features = false`
   that names them. Both OCPP versions, the client and the server are always compiled.
+- Placeholders that were never wired to anything: `TransportEvent::MessageSent` and
+  `TransportEvent::Error` (never emitted), the `OcppClient` stub, `MessageEnvelope`, `TransportStats` and
+  the `utils` module of `ocpp-transport`, `BatchSerializer` (OCPP has no batches), and
+  `OcppError::Database` and `OcppError::RateLimitExceeded` (never raised).
+- The `Transport` trait: its `state()` always answered `Connected`. `WebSocketClient` keeps
+  `send_message`, `close` and `connection_id` as its own methods; `state_async()` reports the real state.
 
 ### Fixed
 
 Notable fixes made on the way to 1.0.0:
 
+- **Wire format.** Frames were serialized as JSON objects (`{"0":"CALL","1":"<id>",...}`), not the
+  OCPP-J arrays every other implementation sends, so the server and the simulator only understood each
+  other: a real charge point's frames were dropped as malformed, and a real CSMS could not read the
+  simulator. Frames are now OCPP-J arrays in both directions.
+- The 1.6J security extension types now match the whitepaper schemas:
+  `GetInstalledCertificateIdsResponse` uses the 1.6J key `certificateHashData` (it had the 2.0.1
+  `certificateHashDataChain`), `requestId` is optional on `LogStatusNotification` and
+  `SignedFirmwareStatusNotification`, and `FirmwareType.signature` is required.
 - Schema validation accepts one-decimal charging limits under `multipleOf: 0.1` (#18).
 - A reconnecting charge point is no longer evicted by the teardown of its previous session (#50).
 - The two spec-defined CALLERROR codes the enum was missing now parse (#261).
@@ -319,8 +390,9 @@ The full list, with reasons, is in the [README](README.md#known-limitations). In
   start and stop point is acted on, driven by the events the application injects; the simulator has no EV,
   contactor or parking sensor of its own.
 - The simulator maps `evseId` to `connectorId` one to one with one connector per EVSE.
-- Typed `TransportEvent`s for boot, status, meter values and transactions exist for 1.6J stations only.
-- OCPP 2.0, OCPP 2.1 and SOAP are not supported.
+- The simulator's 1.6J security extension has no PKI: certificates are judged by PEM armor and size, and
+  firmware signatures are not verified.
+- OCPP 2.0, OCPP 2.1 and SOAP are not supported. OCPP 2.1 is planned for 1.1.
 
 ### Notes for downstream copies
 
@@ -336,6 +408,14 @@ syncs to 1.0.0, from the history of those paths:
   (#321), default descriptions for error codes (#379), `Display` for the frame envelopes (#332),
   caller-supplied CALL `unique_id` (#288).
 - `ocpp-types/src/lib.rs` now declares `pub mod v201;`, which the sync script strips.
+- In this release: `Message` and the three frame structs serialize as OCPP-J arrays (the copy decodes the
+  wire through `RawMessage`, which was already the array form, so it is unaffected); two CALLERROR codes
+  added (`RpcFrameworkError`, `MessageTypeNotSupported`); `OcppVersion::subprotocol` and
+  `from_subprotocol` added; `OcppError::Database` and `RateLimitExceeded` removed; `#[non_exhaustive]` on
+  `OcppVersion`, `MessageType`, `Message`, `RawMessage`, `CallErrorCode`, `OcppError` and
+  `SchemaKeyword`; in `v16j.rs`, `GetInstalledCertificateIdsResponse::certificate_hash_data` (was
+  `certificate_hash_data_chain`), `Option<i32>` request ids on the two status notifications and a required
+  `FirmwareType::signature`. None of these names is used in the monorepo outside the copied files.
 
 To list every commit that touched the copied paths since the last sync, run
 `git log --oneline <last-synced-commit>..v1.0.0 -- crates/ocpp-types/src crates/ocpp-messages/src/v16j.rs crates/ocpp-messages/src/validation.rs`.

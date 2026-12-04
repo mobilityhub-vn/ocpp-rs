@@ -17,7 +17,7 @@ Released as `v1.0.0`. See [CHANGELOG.md](CHANGELOG.md).
 | OCPP 1.6J | Supported | All 39 messages (the 28 of the base spec and the 11 of the security extension) with schema validation, CSMS routing and events, and a full Charge Point simulator. Milestones M1 to M6. |
 | OCPP 2.0.1 | Supported | All 64 CALL messages and their CALLRESULTs, validated against the 2.0.1 FINAL JSON schemas, CSMS routing, and a Charge Point simulator that speaks 2.0.1. Milestone M7. |
 | OCPP 2.0 (before 2.0.1) | Not a target | Superseded by 2.0.1. The reference implementation (mobilityhouse/ocpp) has no 2.0 either. |
-| OCPP 2.1 | Not supported yet | Possible future work. |
+| OCPP 2.1 | Not supported yet | Planned for 1.1. The 1.0 API is shaped so it can be added without a breaking release. |
 | OCPP-S (SOAP) | Out of scope | |
 
 "Supported" means the message types, enums and payload rules are implemented and exercised by the
@@ -90,10 +90,13 @@ cargo run -p ocpp-transport --example csms_location   # location and EVSE invent
 ### Embed a CSMS in your application
 
 `central_system_service` builds a ready-to-start `OcppServer` for OCPP 1.6J. `BootNotification`,
-`Heartbeat` and `StatusNotification` are answered by default; everything else (authorization,
-transactions, your own policy) you register on the dispatcher. Inbound CALLs, outbound CALLs and the
-CALLRESULTs you get back are all schema-validated. `central_system_service_v201` is the 2.0.1
-equivalent.
+`Heartbeat` and `StatusNotification` are answered by default, and every station-initiated notification
+or report is acknowledged; everything else (authorization, transactions, your own policy) you register
+on the dispatcher. Inbound CALLs, outbound CALLs and the CALLRESULTs you get back are all
+schema-validated. `central_system_service_v201` is the 2.0.1 equivalent, and
+`central_system_service_dual` serves 1.6J and 2.0.1 stations on one listener, each with the handlers and
+schemas of the version it negotiated. A handler registered with `on_with_context` also receives a
+`CallContext` naming the station that sent the CALL.
 
 ```rust,ignore
 use ocpp_messages::v16j::{
@@ -148,12 +151,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 From the same `server` you can send commands to a connected charge point, for example
 `server.reset(cp_id, ResetType::Soft).await` or the generic, validated `server.call(cp_id, request)`.
+The named helpers are for 1.6J stations; send a 2.0.1 station its `ocpp_messages::v201` requests with
+`call()`.
 
-The typed events for boot, status, meter values and transactions (`BootNotification`,
-`StatusNotification`, `MeterValues`, `TransactionStarted`, `TransactionStopped`) are produced for
-OCPP 1.6J stations. For a 2.0.1 station the stream carries `Connected`, `Disconnected` and one
-`MessageReceived` per inbound CALL; to react to typed 2.0.1 requests, register `after` hooks on the
-dispatcher.
+The typed events for boot, status, meter values and transactions are produced for both versions:
+`BootNotification`, `StatusNotification`, `MeterValues`, `TransactionStarted` and `TransactionStopped`
+for 1.6J stations, and `BootNotificationV201`, `StatusNotificationV201`, `MeterValuesV201` and
+`TransactionEventV201` (each with the whole request) for 2.0.1 stations. `TransportEvent` is
+`#[non_exhaustive]`, so keep a `_ => {}` arm.
+
+The configuration structs are `#[non_exhaustive]` too: start from `default()` and set the fields you
+need, for example `let mut config = TransportConfig::default(); config.call_timeout = 10;`.
 
 ## What the library does for you
 
@@ -172,6 +180,9 @@ Checked in the code:
   call removes its pending entry, and calls still in flight when a connection closes or the server
   stops are failed rather than left hanging.
 - A reconnecting charge point does not evict its own new session when the old one is torn down.
+- Frames are OCPP-J arrays in both directions. A malformed CALL that still carries a message id is
+  answered with the CALLERROR its version names (`RpcFrameworkError` or `MessageTypeNotSupported` on
+  2.0.1, `FormationViolation` or `GenericError` on 1.6J).
 
 What it does not do is listed next.
 
@@ -195,9 +206,11 @@ What it does not do is listed next.
 - **No automatic reconnect in the simulator.** `auto_reconnect`, `connection_retry_interval` and
   `max_connection_retries` are present in `ChargePointConfig` but nothing reads them in 1.0.0. Call
   `connect()` again yourself.
-- **Event stream gaps.** `TransportEvent::MessageSent` and `TransportEvent::Error` are reserved and not
-  emitted. The `remote_addr` of `TransportEvent::Connected` on the server holds the charge point id (the
-  key to map a `connection_id` to a station), not a network address.
+- **No PKI in the simulator's security extension.** The 1.6J security extension (certificates,
+  `GetLog`, `SignedUpdateFirmware`, `ExtendedTriggerMessage`) and its 2.0.1 counterparts judge a
+  certificate by its PEM armor and size; certificate chains, validity periods and firmware signatures are
+  not verified, and certificate hashes are placeholders. Security events raised while the link is down
+  are logged, not queued.
 - **Fixed connect path.** The server route is `/ocpp/<charge-point-id>`; a reverse proxy has to map to
   that path.
 - **2.0.1 transaction start and stop points.** The simulator acts on every `TxStartPoint` and `TxStopPoint`
