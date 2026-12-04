@@ -88,14 +88,15 @@ async fn start_csms(dispatcher: ActionDispatcher) -> (OcppServer, SocketAddr) {
 }
 
 fn cp_config(addr: SocketAddr, id: &str) -> ChargePointConfig {
-    ChargePointConfig {
-        charge_point_id: id.to_string(),
-        central_system_url: format!("ws://{addr}"),
+    {
+        let mut cfg = ChargePointConfig::default();
+        cfg.charge_point_id = id.to_string();
+        cfg.central_system_url = format!("ws://{addr}");
         // One physical connector keeps the boot announcement deterministic:
         // connector 0 (the CP) plus connector 1.
-        connector_count: 1,
-        auto_reconnect: false,
-        ..ChargePointConfig::default()
+        cfg.connector_count = 1;
+        cfg.auto_reconnect = false;
+        cfg
     }
 }
 

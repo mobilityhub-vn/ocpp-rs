@@ -39,11 +39,12 @@ use ocpp_types::OcppVersion;
 /// background `Heartbeat` races the assertions) and validates every frame
 /// against `SchemaValidator::v201()`.
 async fn start_v201_csms() -> (ocpp_transport::server::OcppServer, SocketAddr) {
-    let cs_config = CentralSystemConfigV201 {
+    let cs_config = {
+        let mut cfg = CentralSystemConfigV201::default();
         // Long interval: the CP starts its heartbeat task on Accepted; a big
         // value keeps it dormant for the life of the test.
-        boot_interval: 3600,
-        ..CentralSystemConfigV201::default()
+        cfg.boot_interval = 3600;
+        cfg
     };
     let (mut server, _events) =
         central_system_service_v201(cs_config, TransportConfig::default(), |_d| {});

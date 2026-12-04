@@ -7,6 +7,7 @@ use thiserror::Error;
 
 /// Charge point error types
 #[derive(Error, Debug, Clone)]
+#[non_exhaustive]
 pub enum ChargePointError {
     /// Connection error
     #[error("Connection error: {0}")]
@@ -303,6 +304,7 @@ impl ChargePointError {
 
 /// Error severity levels
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum ErrorSeverity {
     /// Warning - operation can continue
     Warning,
@@ -324,6 +326,7 @@ impl std::fmt::Display for ErrorSeverity {
 
 /// Error categories
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum ErrorCategory {
     /// Network/connection related errors
     Network,

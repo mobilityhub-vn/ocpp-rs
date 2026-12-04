@@ -29,7 +29,7 @@ jobs:
     # `main` red by tightening or adding a clippy/rustfmt lint under
     # `-D warnings`. clippy 1.99.0 did exactly that (see #591); toolchain
     # bumps here are now a deliberate, reviewable change. Bump this pin to
-    # adopt newer lints on purpose.
+    # adopt newer lints on purpose, together with the `docs` pin (#593).
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@1.99.0
       with:
@@ -119,7 +119,7 @@ jobs:
     - name: Upload coverage reports
       uses: codecov/codecov-action@v5
       with:
-        file: coverage/cobertura.xml
+        files: coverage/cobertura.xml
         flags: unittests
         name: codecov-umbrella
         fail_ci_if_error: false
@@ -131,16 +131,18 @@ jobs:
     - name: Checkout code
       uses: actions/checkout@v4
 
-    - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
+    - name: Install cargo-audit
+      uses: taiki-e/install-action@cargo-audit
 
-    - name: Cache dependencies
-      uses: Swatinem/rust-cache@v2
-
+    # Audits the committed Cargo.lock: the versions CI, the Docker image and the
+    # simulator are built from. rustsec/audit-check ran `cargo generate-lockfile`
+    # first, so it audited the newest compatible versions instead, and stayed
+    # green while the lock held h2 0.4.14 and url 2.5.8 (RUSTSEC-2026-0258,
+    # RUSTSEC-2026-0592). Vulnerabilities fail the job by default; unsound and
+    # yanked crates fail it too. Unmaintained crates stay warnings: see
+    # .cargo/audit.toml.
     - name: Run cargo audit
-      uses: rustsec/audit-check@v1.4.1
-      with:
-        token: ${{ secrets.GITHUB_TOKEN }}
+      run: cargo audit --deny unsound --deny yanked
 
   docs:
     name: Documentation
@@ -151,8 +153,11 @@ jobs:
     - name: Checkout code
       uses: actions/checkout@v4
 
+    # Pinned to the same toolchain as `lint` (#593): rustdoc runs under
+    # `--deny warnings`, so a new stable rustdoc lint must not turn `main` red
+    # by itself. Bump this pin together with the `lint` pin.
     - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
+      uses: dtolnay/rust-toolchain@1.99.0
 
     - name: Cache dependencies
       uses: Swatinem/rust-cache@v2
@@ -189,6 +194,18 @@ jobs:
     - name: Check MSRV
       run: cargo check --workspace --all-targets --all-features
 
+  # Builds the demo CSMS image so the Dockerfile cannot rot unnoticed.
+  docker:
+    name: Docker image (demo CSMS)
+    needs: lint
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Build image
+      run: docker build -t ocpp-rs-csms:ci .
+
   conformance:
     name: OCPP Conformance Tests
     needs: lint
@@ -204,8 +221,8 @@ jobs:
     - name: Cache dependencies
       uses: Swatinem/rust-cache@v2
 
-    - name: Run OCPP 1.6J conformance tests
+    # The suite covers both supported versions (1.6J and 2.0.1) in one run.
+    - name: Run OCPP 1.6J and 2.0.1 conformance tests
       run: cargo test --package ocpp-conformance --all-features -- --nocapture
       env:
-        OCPP_VERSION: "1.6J"
         RUST_LOG: info

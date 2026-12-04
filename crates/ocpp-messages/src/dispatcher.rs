@@ -11,7 +11,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use ocpp_types::{OcppError, OcppResult};
+use ocpp_types::{OcppError, OcppResult, OcppVersion};
 use serde_json::Value;
 
 use crate::schema_validation::SchemaValidator;
@@ -19,7 +19,60 @@ use crate::{CallMessage, OcppAction};
 
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 
-/// Type-erased on-handler: `(payload Value, triggering CALL's unique_id)` in,
+/// Who sent a CALL and in which session: what a handler registered with
+/// [`ActionDispatcher::on_with_context`] or [`ActionDispatcher::after_with_context`]
+/// receives next to the typed request.
+///
+/// On the CSMS side the transport fills it per connection: `OcppServer` passes
+/// the charge point id from the connect path `/ocpp/<id>`, the connection id and
+/// the OCPP version negotiated in the WebSocket handshake, so one handler can
+/// answer each station for itself (authorize per station, number transactions
+/// per station). A plain [`ActionDispatcher::dispatch`] call fills only the
+/// `unique_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CallContext {
+    /// The CALL's message id (`uniqueId`).
+    pub unique_id: String,
+    /// The charge point that sent the CALL, when the caller knows it.
+    pub charge_point_id: Option<String>,
+    /// The transport connection the CALL arrived on, when there is one.
+    pub connection_id: Option<uuid::Uuid>,
+    /// The OCPP version of the session, when the caller knows it.
+    pub ocpp_version: Option<OcppVersion>,
+}
+
+impl CallContext {
+    /// A context that carries only the CALL's message id.
+    pub fn new(unique_id: impl Into<String>) -> Self {
+        Self {
+            unique_id: unique_id.into(),
+            charge_point_id: None,
+            connection_id: None,
+            ocpp_version: None,
+        }
+    }
+
+    /// Set the charge point id.
+    pub fn with_charge_point_id(mut self, charge_point_id: impl Into<String>) -> Self {
+        self.charge_point_id = Some(charge_point_id.into());
+        self
+    }
+
+    /// Set the connection id.
+    pub fn with_connection_id(mut self, connection_id: uuid::Uuid) -> Self {
+        self.connection_id = Some(connection_id);
+        self
+    }
+
+    /// Set the OCPP version of the session.
+    pub fn with_ocpp_version(mut self, ocpp_version: OcppVersion) -> Self {
+        self.ocpp_version = Some(ocpp_version);
+        self
+    }
+}
+
+/// Type-erased on-handler: `(payload Value, the CALL's [`CallContext`])` in,
 /// serialised response `Value` out.
 ///
 /// The `unique_id` arg is the port of the reference's optional `call_unique_id`
@@ -28,10 +81,10 @@ type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 /// plain [`ActionDispatcher::on`] erasure ignores it. Threading it through the
 /// erased signature (rather than storing two handler variants) keeps a single
 /// route type and lets `dispatch()` supply the id unconditionally.
-type HandlerFn = Box<dyn Fn(Value, String) -> BoxFuture<OcppResult<Value>> + Send + Sync>;
+type HandlerFn = Box<dyn Fn(Value, CallContext) -> BoxFuture<OcppResult<Value>> + Send + Sync>;
 
 /// Type-erased after-hook: `(request payload Value, `@on` handler's response
-/// Value, triggering CALL's unique_id)` in, fire-and-forget (`()`).
+/// Value, the CALL's [`CallContext`])` in, fire-and-forget (`()`).
 ///
 /// As with [`HandlerFn`], each erasure consumes only the arguments its builder
 /// opted into and ignores the rest: the plain [`ActionDispatcher::after`] uses
@@ -43,7 +96,7 @@ type HandlerFn = Box<dyn Fn(Value, String) -> BoxFuture<OcppResult<Value>> + Sen
 /// Threading all three through one signature (rather than
 /// storing several hook variants) keeps a single `after_hooks` map; `dispatch()`
 /// always supplies every argument.
-type AfterFn = Box<dyn Fn(Value, Value, String) -> BoxFuture<()> + Send + Sync>;
+type AfterFn = Box<dyn Fn(Value, Value, CallContext) -> BoxFuture<()> + Send + Sync>;
 
 /// A registered `@on` route: the handler plus its per-route options.
 ///
@@ -123,9 +176,8 @@ impl ActionDispatcher {
         self.validator.is_some()
     }
 
-    /// The OCPP version label of the attached [`SchemaValidator`] (`"1.6"` /
-    /// `"2.0.1"`), or `None` when the dispatcher is version-generic (no validator
-    /// attached).
+    /// The OCPP version of the attached [`SchemaValidator`], or `None` when the
+    /// dispatcher is version-generic (no validator attached).
     ///
     /// This is the version context the reference threads into `_raise_key_error`
     /// for the unrouted-action `NotSupported` cause
@@ -134,7 +186,7 @@ impl ActionDispatcher {
     /// version-agnostic cause — mirroring the same conservative choice
     /// `unrouted_action_error` makes when it cannot tell a known action from an
     /// unknown one.
-    pub fn ocpp_version(&self) -> Option<&'static str> {
+    pub fn ocpp_version(&self) -> Option<OcppVersion> {
         self.validator.as_ref().map(|v| v.ocpp_version())
     }
 
@@ -187,7 +239,7 @@ impl ActionDispatcher {
         Fut: Future<Output = OcppResult<Req::Response>> + Send + 'static,
         F: Fn(Req) -> Fut + Send + Sync + Clone + 'static,
     {
-        let erased: HandlerFn = Box::new(move |raw: Value, _unique_id: String| {
+        let erased: HandlerFn = Box::new(move |raw: Value, _context: CallContext| {
             let h = handler.clone();
             Box::pin(async move {
                 let req: Req = serde_json::from_value(raw).map_err(|e| OcppError::Json {
@@ -230,13 +282,13 @@ impl ActionDispatcher {
         Fut: Future<Output = OcppResult<Req::Response>> + Send + 'static,
         F: Fn(Req, String) -> Fut + Send + Sync + Clone + 'static,
     {
-        let erased: HandlerFn = Box::new(move |raw: Value, unique_id: String| {
+        let erased: HandlerFn = Box::new(move |raw: Value, context: CallContext| {
             let h = handler.clone();
             Box::pin(async move {
                 let req: Req = serde_json::from_value(raw).map_err(|e| OcppError::Json {
                     message: e.to_string(),
                 })?;
-                let resp = h(req, unique_id).await?;
+                let resp = h(req, context.unique_id).await?;
                 serde_json::to_value(resp).map_err(|e| OcppError::Json {
                     message: e.to_string(),
                 })
@@ -263,14 +315,15 @@ impl ActionDispatcher {
         Fut: Future<Output = ()> + Send + 'static,
         F: Fn(Req) -> Fut + Send + Sync + Clone + 'static,
     {
-        let erased: AfterFn = Box::new(move |raw: Value, _response: Value, _unique_id: String| {
-            let h = hook.clone();
-            Box::pin(async move {
-                if let Ok(req) = serde_json::from_value::<Req>(raw) {
-                    h(req).await;
-                }
-            })
-        });
+        let erased: AfterFn =
+            Box::new(move |raw: Value, _response: Value, _context: CallContext| {
+                let h = hook.clone();
+                Box::pin(async move {
+                    if let Ok(req) = serde_json::from_value::<Req>(raw) {
+                        h(req).await;
+                    }
+                })
+            });
         self.after_hooks.insert(Req::ACTION_NAME, erased);
     }
 
@@ -292,14 +345,15 @@ impl ActionDispatcher {
         Fut: Future<Output = ()> + Send + 'static,
         F: Fn(Req, String) -> Fut + Send + Sync + Clone + 'static,
     {
-        let erased: AfterFn = Box::new(move |raw: Value, _response: Value, unique_id: String| {
-            let h = hook.clone();
-            Box::pin(async move {
-                if let Ok(req) = serde_json::from_value::<Req>(raw) {
-                    h(req, unique_id).await;
-                }
-            })
-        });
+        let erased: AfterFn =
+            Box::new(move |raw: Value, _response: Value, context: CallContext| {
+                let h = hook.clone();
+                Box::pin(async move {
+                    if let Ok(req) = serde_json::from_value::<Req>(raw) {
+                        h(req, context.unique_id).await;
+                    }
+                })
+            });
         self.after_hooks.insert(Req::ACTION_NAME, erased);
     }
 
@@ -335,21 +389,22 @@ impl ActionDispatcher {
         Fut: Future<Output = ()> + Send + 'static,
         F: Fn(Req, Req::Response) -> Fut + Send + Sync + Clone + 'static,
     {
-        let erased: AfterFn = Box::new(move |raw: Value, response: Value, _unique_id: String| {
-            let h = hook.clone();
-            Box::pin(async move {
-                // Both the request and the response must deserialise for the hook
-                // to run — mirroring the plain `after`, which is skipped when the
-                // request fails to deserialise. `response` is the already-
-                // validated CALLRESULT payload threaded in by `dispatch()`.
-                if let (Ok(req), Ok(resp)) = (
-                    serde_json::from_value::<Req>(raw),
-                    serde_json::from_value::<Req::Response>(response),
-                ) {
-                    h(req, resp).await;
-                }
-            })
-        });
+        let erased: AfterFn =
+            Box::new(move |raw: Value, response: Value, _context: CallContext| {
+                let h = hook.clone();
+                Box::pin(async move {
+                    // Both the request and the response must deserialise for the hook
+                    // to run — mirroring the plain `after`, which is skipped when the
+                    // request fails to deserialise. `response` is the already-
+                    // validated CALLRESULT payload threaded in by `dispatch()`.
+                    if let (Ok(req), Ok(resp)) = (
+                        serde_json::from_value::<Req>(raw),
+                        serde_json::from_value::<Req::Response>(response),
+                    ) {
+                        h(req, resp).await;
+                    }
+                })
+            });
         self.after_hooks.insert(Req::ACTION_NAME, erased);
     }
 
@@ -396,7 +451,7 @@ impl ActionDispatcher {
         Fut: Future<Output = ()> + Send + 'static,
         F: Fn(Req, Req::Response, String) -> Fut + Send + Sync + Clone + 'static,
     {
-        let erased: AfterFn = Box::new(move |raw: Value, response: Value, unique_id: String| {
+        let erased: AfterFn = Box::new(move |raw: Value, response: Value, context: CallContext| {
             let h = hook.clone();
             Box::pin(async move {
                 // Both the request and the response must deserialise for the hook
@@ -407,7 +462,74 @@ impl ActionDispatcher {
                     serde_json::from_value::<Req>(raw),
                     serde_json::from_value::<Req::Response>(response),
                 ) {
-                    h(req, resp, unique_id).await;
+                    h(req, resp, context.unique_id).await;
+                }
+            })
+        });
+        self.after_hooks.insert(Req::ACTION_NAME, erased);
+    }
+
+    /// Register a typed `@on` handler that also receives the CALL's
+    /// [`CallContext`]: on the CSMS side, which charge point sent it, on which
+    /// connection, and the session's OCPP version.
+    ///
+    /// Replaces any previously registered handler for the same action. The
+    /// route validates against the dispatcher's [`SchemaValidator`], like
+    /// [`on`](Self::on).
+    ///
+    /// ```ignore
+    /// dispatcher.on_with_context(|req: AuthorizeRequest, ctx: CallContext| async move {
+    ///     let station = ctx.charge_point_id.unwrap_or_default();
+    ///     Ok(AuthorizeResponse { id_tag_info: lookup(&station, &req.id_tag).await })
+    /// });
+    /// ```
+    pub fn on_with_context<Req, Fut, F>(&mut self, handler: F)
+    where
+        Req: OcppAction + 'static,
+        Fut: Future<Output = OcppResult<Req::Response>> + Send + 'static,
+        F: Fn(Req, CallContext) -> Fut + Send + Sync + Clone + 'static,
+    {
+        let erased: HandlerFn = Box::new(move |raw: Value, context: CallContext| {
+            let h = handler.clone();
+            Box::pin(async move {
+                let req: Req = serde_json::from_value(raw).map_err(|e| OcppError::Json {
+                    message: e.to_string(),
+                })?;
+                let resp = h(req, context).await?;
+                serde_json::to_value(resp).map_err(|e| OcppError::Json {
+                    message: e.to_string(),
+                })
+            })
+        });
+        self.handlers.insert(
+            Req::ACTION_NAME,
+            Route {
+                handler: erased,
+                skip_validation: false,
+            },
+        );
+    }
+
+    /// Register an `@after` hook that receives the request, the `@on`
+    /// handler's validated response and the CALL's [`CallContext`]. Runs on a
+    /// spawned task after the response is produced, like
+    /// [`after_with_response`](Self::after_with_response); skipped when the
+    /// request or the response does not deserialize.
+    pub fn after_with_context<Req, Fut, F>(&mut self, hook: F)
+    where
+        Req: OcppAction + 'static,
+        Req::Response: 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+        F: Fn(Req, Req::Response, CallContext) -> Fut + Send + Sync + Clone + 'static,
+    {
+        let erased: AfterFn = Box::new(move |raw: Value, response: Value, context: CallContext| {
+            let h = hook.clone();
+            Box::pin(async move {
+                if let (Ok(req), Ok(resp)) = (
+                    serde_json::from_value::<Req>(raw),
+                    serde_json::from_value::<Req::Response>(response),
+                ) {
+                    h(req, resp, context).await;
                 }
             })
         });
@@ -426,6 +548,21 @@ impl ActionDispatcher {
     /// If an `@after` hook is registered, it is spawned via `tokio::spawn`
     /// after the handler returns successfully (non-blocking).
     pub async fn dispatch(&self, call: &CallMessage) -> OcppResult<Value> {
+        self.dispatch_with_context(call, CallContext::new(call.unique_id.clone()))
+            .await
+    }
+
+    /// [`dispatch`](Self::dispatch) with the caller's [`CallContext`] (who sent
+    /// the CALL, on which connection, in which OCPP version), handed to handlers
+    /// and hooks registered with [`on_with_context`](Self::on_with_context) and
+    /// [`after_with_context`](Self::after_with_context). The context's
+    /// `unique_id` is set from `call`.
+    pub async fn dispatch_with_context(
+        &self,
+        call: &CallMessage,
+        mut context: CallContext,
+    ) -> OcppResult<Value> {
+        context.unique_id = call.unique_id.clone();
         let action = call.action.as_str();
 
         // Resolve the route first: the per-route `skip_validation` flag decides
@@ -456,8 +593,7 @@ impl ActionDispatcher {
         // available to any handler that opts into it. Plain `on`/`after`
         // erasures ignore it; `on_with_id`/`after_with_id` consume it.
         let payload = call.payload.clone();
-        let unique_id = call.unique_id.clone();
-        let response = (route.handler)(payload.clone(), unique_id.clone()).await?;
+        let response = (route.handler)(payload.clone(), context.clone()).await?;
 
         // Schema-validate the *outgoing* CALLRESULT before returning it, the
         // symmetric port of `_handle_call()`'s second `validate_payload(response,
@@ -492,7 +628,7 @@ impl ActionDispatcher {
         // reference's conditional `call_response`/`call_unique_id` injection in
         // `_handle_call()`. `response` is cloned because it is also returned below.
         if let Some(after) = self.after_hooks.get(action) {
-            tokio::spawn(after(payload, response.clone(), unique_id));
+            tokio::spawn(after(payload, response.clone(), context));
         }
 
         Ok(response)

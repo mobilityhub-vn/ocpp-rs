@@ -19,11 +19,33 @@ pub use uuid::Uuid;
 
 /// OCPP protocol version
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum OcppVersion {
     #[serde(rename = "1.6")]
     V16J,
     #[serde(rename = "2.0.1")]
     V201,
+}
+
+impl OcppVersion {
+    /// The OCPP-J WebSocket subprotocol for this version: `ocpp1.6` or
+    /// `ocpp2.0.1`.
+    pub fn subprotocol(self) -> &'static str {
+        match self {
+            OcppVersion::V16J => "ocpp1.6",
+            OcppVersion::V201 => "ocpp2.0.1",
+        }
+    }
+
+    /// The version a negotiated OCPP-J subprotocol names, or `None` for one this
+    /// library does not speak.
+    pub fn from_subprotocol(subprotocol: &str) -> Option<Self> {
+        match subprotocol {
+            "ocpp1.6" => Some(OcppVersion::V16J),
+            "ocpp2.0.1" => Some(OcppVersion::V201),
+            _ => None,
+        }
+    }
 }
 
 impl std::fmt::Display for OcppVersion {
@@ -38,6 +60,7 @@ impl std::fmt::Display for OcppVersion {
 /// Message type identifier for OCPP messages
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
+#[non_exhaustive]
 pub enum MessageType {
     Call = 2,
     CallResult = 3,

@@ -6,6 +6,13 @@
 //! - Status notifications and meter values
 //! - WebSocket connection to Central System
 //! - Real-world charging scenarios simulation
+//! - The OCPP 1.6J **Security extension** (security whitepaper edition 2):
+//!   certificate management (`CertificateSigned`, `InstallCertificate`,
+//!   `GetInstalledCertificateIds`, `DeleteCertificate`, `SignCertificate`),
+//!   `ExtendedTriggerMessage`, log upload (`GetLog` /
+//!   `LogStatusNotification`), secure firmware update (`SignedUpdateFirmware` /
+//!   `SignedFirmwareStatusNotification`) and `SecurityEventNotification`; see
+//!   [`v16j_security`]
 
 pub mod auth_cache;
 pub mod charging_profiles;
@@ -18,6 +25,11 @@ pub mod message_handler;
 pub mod meter_sampler;
 pub mod state_machine;
 pub mod transaction;
+pub mod v16j_certificates;
+pub mod v16j_log_upload;
+pub mod v16j_security;
+pub mod v16j_signed_firmware;
+pub mod v201_authorize;
 pub mod v201_certificate_store;
 pub mod v201_charging_profiles;
 pub mod v201_command;
@@ -34,6 +46,7 @@ pub mod v201_publish_firmware;
 pub mod v201_station_ceiling;
 pub mod v201_transaction;
 pub mod v201_tx_default_profile;
+pub mod v201_tx_points;
 
 use anyhow::Result;
 use auth_cache::AuthCache;
@@ -64,9 +77,7 @@ use ocpp_messages::{
     ActionDispatcher, CallMessage, Message, MessageType, OcppAction, SchemaValidator,
 };
 use ocpp_transport::client::WebSocketClient;
-use ocpp_transport::{
-    MessageHandler as TransportMessageHandler, Transport, TransportConfig, TransportEvent,
-};
+use ocpp_transport::{MessageHandler as TransportMessageHandler, TransportConfig, TransportEvent};
 use ocpp_types::common::{
     AuthorizationStatus, AvailabilityStatus, IdTagInfo, KeyValue, Measurand, ReadingContext, Reason,
 };
@@ -169,7 +180,7 @@ use ocpp_types::v201::{
     UnlockStatusEnumType, UpdateFirmwareStatusEnumType, UploadLogStatusEnumType,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
@@ -192,6 +203,7 @@ use v201_command::ConnectorReservState;
 /// retained by the CP so a subsequent
 /// `TriggerMessage(FirmwareStatusNotification)` reports them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum FirmwareUpdateOutcome {
     /// Happy path: `Downloading → Downloaded → Installing → Installed`.
     #[default]
@@ -214,6 +226,7 @@ pub enum FirmwareUpdateOutcome {
 /// always `UnlockFailed` regardless of this knob (the CP cannot unlock a
 /// connector it does not have).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum UnlockConnectorOutcome {
     /// Happy path: the lock is controllable. A valid connector unlocks
     /// (`Unlocked`); any active transaction on it is stopped first (reason
@@ -234,6 +247,7 @@ pub enum UnlockConnectorOutcome {
 /// none, a silent no-op. The outcome is returned (never panicked) so a caller or
 /// test can assert exactly what the injection did without inspecting the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MonitorTripOutcome {
     /// No installed monitor watches the injected (component, variable) identity,
     /// so no `NotifyEvent` was emitted. The benign case a caller uses to tell a
@@ -252,18 +266,32 @@ pub enum MonitorTripOutcome {
 
 /// The result of driving a live 2.0.1 transaction across a charging-state
 /// transition — via [`ChargePoint::transition_charging_state`] (the interim
-/// suspend/resume states, Issue #577) or [`ChargePoint::plug_in_cable`] (the
-/// pre-authorization `EVConnected` plug-in phase, Issue #579).
+/// suspend/resume states, Issue #577), [`ChargePoint::plug_in_cable`] (the
+/// pre-authorization `EVConnected` plug-in phase, Issue #579),
+/// [`ChargePoint::energy_transfer_stopped`] / [`ChargePoint::power_path_opened`]
+/// (the end of energy transfer and the power path opening) or
+/// [`ChargePoint::ev_detected`] (a vehicle detected in the parking bay).
 ///
 /// A transition either advanced a real change — emitting one interim
 /// `TransactionEvent(Updated)` under the relevant `triggerReason` — or was a
 /// benign no-op (the connector was already in the target state, or no
 /// transaction is running on the EVSE). A cable-plug on a station whose
 /// `TxStartPoint` includes `EVConnected` is the one case that instead *opens* a
-/// transaction ([`Opened`](Self::Opened); Issue #582). The outcome is returned
-/// (never panicked) so a caller or test can assert exactly what the injection
-/// did without inspecting the wire.
+/// transaction ([`Opened`](Self::Opened); Issue #582), and a change that stops a
+/// configured `EnergyTransfer` or `PowerPathClosed` `TxStopPoint` condition
+/// *ends* it ([`Ended`](Self::Ended)). The outcome is returned (never panicked)
+/// so a caller or test can assert exactly what the injection did without
+/// inspecting the wire.
+///
+/// The hooks that report a state change return this type rather than
+/// [`TxStopPointOutcome`] because the outcome of a state change is one of
+/// "nothing to change", "reported as an `Updated`" or "ended the transaction":
+/// `TxStopPointOutcome` has no way to say that an `Updated` went out (nor its
+/// `seqNo`). The hooks that only ever end a transaction
+/// ([`ChargePoint::unplug_cable`], [`ChargePoint::ev_departed`]) return
+/// `TxStopPointOutcome`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ChargingStateChangeOutcome {
     /// No transaction is active on the target EVSE, so the suspend/resume was
     /// inert — no event emitted, no `seqNo` burned. The benign case a caller
@@ -279,18 +307,66 @@ pub enum ChargingStateChangeOutcome {
         /// The `seqNo` stamped on the emitted `TransactionEvent`.
         seq_no: i32,
     },
-    /// The cable-plug **opened** a fresh transaction — a station whose
-    /// `TxStartPoint` includes `EVConnected` (Issue #582): one
-    /// `TransactionEvent(Started, triggerReason = CablePluggedIn, chargingState =
-    /// EVConnected)` was emitted at `seqNo = 0`, and `transaction_id` is the
-    /// station-chosen id the new transaction is keyed on (so the caller can later
-    /// advance or stop it). Distinct from [`Emitted`](Self::Emitted), which
-    /// advances an *already-open* transaction with an interim `Updated`.
+    /// A physical lifecycle event **opened** a fresh transaction, rather than
+    /// advancing one, so the emitted event was the transaction's `Started`:
+    /// a cable-plug under an `EVConnected` `TxStartPoint` (Issue #582) emits
+    /// `Started(CablePluggedIn, EVConnected)`, and a power-path-close under a
+    /// `PowerPathClosed` `TxStartPoint` (Issue #599) or an energy-transfer-start
+    /// under an `EnergyTransfer` `TxStartPoint` (Issue #603) emits
+    /// `Started(ChargingStateChanged, Charging)` — all at `seqNo = 0`.
+    /// `transaction_id` is the station-chosen id the new transaction is keyed on
+    /// (so the caller can later advance or stop it). Distinct from
+    /// [`Emitted`](Self::Emitted), which advances an *already-open* transaction
+    /// with an interim `Updated`.
     Opened {
         /// The station-chosen `transactionId` of the newly opened transaction.
         transaction_id: i32,
         /// The `seqNo` of the opening `Started` event (always `0`).
         seq_no: i32,
+    },
+    /// The change stopped a condition of a configured
+    /// [`TxStopPoint`](ChargePointConfig::tx_stop_points) — `Charging` was left
+    /// under `EnergyTransfer`, or the power path opened under `PowerPathClosed`
+    /// — so the transaction was **ended** instead of reported as an `Updated`:
+    /// one `TransactionEvent(Ended, ChargingStateChanged)` was sent and
+    /// acknowledged and the connector returned to `Available`, exactly as
+    /// [`ChargePoint::stop_transaction`] does. `stoppedReason` is `StoppedByEV`
+    /// when the new state is `SuspendedEV` and `Local` otherwise.
+    Ended {
+        /// The `transactionId` of the transaction that was ended.
+        transaction_id: i32,
+    },
+}
+
+/// What a physical end-of-condition hook did against the station's configured
+/// OCPP 2.0.1 [`TxStopPoint`](ChargePointConfig::tx_stop_points) (Issue #605):
+/// [`ChargePoint::unplug_cable`] for the `EVConnected` stop point and
+/// [`ChargePoint::ev_departed`] for `ParkingBayOccupancy`.
+///
+/// The `EnergyTransfer` and `PowerPathClosed` stop points are conditions on the
+/// charging state, so the hooks that move it report their end as
+/// [`ChargingStateChangeOutcome::Ended`].
+///
+/// Returned (never panicked) so a caller or test can tell a transaction that was
+/// ended from a release that ended nothing, without inspecting the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TxStopPointOutcome {
+    /// No transaction is open on the target EVSE (or the EVSE does not exist),
+    /// so there was nothing to end — no event emitted.
+    NoTransaction,
+    /// A transaction is open, but the condition that just ended is not a
+    /// configured stop point, so the transaction continues — no event emitted.
+    /// It still ends through another configured stop point or an explicit
+    /// [`ChargePoint::stop_transaction`].
+    NotAStopPoint,
+    /// The condition is a configured stop point and the open transaction was
+    /// ended: one `TransactionEvent(Ended)` was sent and acknowledged and the
+    /// connector returned to `Available`, exactly as
+    /// [`ChargePoint::stop_transaction`] does.
+    Ended {
+        /// The `transactionId` of the transaction that was ended.
+        transaction_id: i32,
     },
 }
 
@@ -305,6 +381,7 @@ pub enum ChargingStateChangeOutcome {
 /// The schedule leg is emitted **only** on [`Accepted`](Self::Accepted); the other
 /// two arms mean the needs leg alone ran and the schedule was never sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum EvChargingNegotiationOutcome {
     /// The CSMS answered the needs leg `Rejected` (smart-charging service not
     /// available). The negotiation stopped; the schedule leg was **not** emitted.
@@ -328,6 +405,15 @@ pub enum EvChargingNegotiationOutcome {
 /// Default OCPP version for a Charge Point config — 1.6J, the version the
 /// simulator's runtime speaks today. Used by `#[serde(default)]` on
 /// [`ChargePointConfig::protocol_version`] so older serialized configs load.
+/// The arm of a match on the station's `protocol_version` for a version other
+/// than 1.6J and 2.0.1. [`ChargePoint::new`] refuses any other version, so a
+/// constructed station never reaches it.
+macro_rules! unsupported_version {
+    () => {
+        unreachable!("ChargePoint::new accepts only OCPP 1.6J and 2.0.1")
+    };
+}
+
 fn default_protocol_version() -> OcppVersion {
     OcppVersion::V16J
 }
@@ -341,10 +427,7 @@ fn default_protocol_version() -> OcppVersion {
 /// offers exactly the one version it speaks (unlike the CSMS/server side, which
 /// may *accept* several); this keeps the negotiated protocol honest.
 pub fn subprotocols_for(version: OcppVersion) -> Vec<String> {
-    match version {
-        OcppVersion::V16J => vec!["ocpp1.6".to_string()],
-        OcppVersion::V201 => vec!["ocpp2.0.1".to_string()],
-    }
+    vec![version.subprotocol().to_string()]
 }
 
 /// Normalize a 2.0.1 `RegistrationStatusEnumType` onto the 1.6J
@@ -428,6 +511,7 @@ struct BootOutcome {
 
 /// Charge point configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ChargePointConfig {
     /// Charge point identifier
     pub charge_point_id: String,
@@ -438,13 +522,12 @@ pub struct ChargePointConfig {
     /// which provisioning payloads are built (see
     /// [`ChargePointConfig::v201_boot_notification_request`]).
     ///
-    /// Defaults to [`OcppVersion::V16J`], which leaves all existing behavior
-    /// unchanged. **Note:** the live message loop (boot handshake, heartbeat,
-    /// `StatusNotification`, transactions) currently speaks 1.6J regardless of
-    /// this field — end-to-end 2.0.1 runtime wiring is the slice-2 follow-up.
-    /// Setting [`OcppVersion::V201`] today changes the *offered subprotocol* to
-    /// `ocpp2.0.1` and unlocks the 2.0.1 provisioning builders, but does not yet
-    /// re-route the runtime; treat it as opt-in to an in-progress feature.
+    /// Defaults to [`OcppVersion::V16J`]. [`OcppVersion::V201`] switches the
+    /// whole runtime to 2.0.1: the boot handshake, heartbeat,
+    /// `StatusNotification`, transactions (as `TransactionEvent`) and every
+    /// CSMS command the simulator handles. Prefer
+    /// [`ChargePointConfig::for_version`], which keeps this field and the
+    /// offered subprotocol in step.
     ///
     /// `#[serde(default)]` so a persisted config predating this field still
     /// deserializes (to [`OcppVersion::V16J`]) rather than failing to load.
@@ -462,11 +545,13 @@ pub struct ChargePointConfig {
     /// transaction. Defaults to `[Energy.Active.Import.Register]`, matching the
     /// OCPP default for the `MeterValuesSampledData` configuration key.
     pub meter_value_measurands: Vec<Measurand>,
-    /// Connection retry interval in seconds
+    /// Reserved: not read in 1.0 (there is no automatic reconnect; call
+    /// [`ChargePoint::connect`] again). Seconds between connection attempts.
     pub connection_retry_interval: u64,
-    /// Maximum connection retry attempts
+    /// Reserved: not read in 1.0. Maximum connection attempts.
     pub max_connection_retries: u32,
-    /// Enable automatic reconnection
+    /// Reserved: not read in 1.0. Whether to reconnect automatically after
+    /// the link drops.
     pub auto_reconnect: bool,
     /// Timeout for individual OCPP CALL/CALLRESULT round-trips in seconds.
     /// Matches the Python reference default of 30 s (charge_point.py).
@@ -542,11 +627,23 @@ pub struct ChargePointConfig {
     pub local_auth_list_max_length: usize,
     /// The OCPP 2.0.1 `TxStartPoint` set configured on this station — the events
     /// that mark a transaction as started (OCPP 2.0.1 Part 2, the
-    /// `TxCtrlr.TxStartPoint` device-model variable). The simulator consults one
-    /// bit of it today: whether `EVConnected` is a start point, which decides
-    /// whether plugging the cable *opens* the transaction (see
-    /// [`ChargePoint::plug_in_cable`]) or merely precedes an
-    /// authorization-opened one.
+    /// `TxCtrlr.TxStartPoint` device-model variable). The transaction opens at
+    /// the first configured point the session reaches: `Authorized`
+    /// ([`ChargePoint::start_transaction`]), `EVConnected`
+    /// ([`ChargePoint::plug_in_cable`]), `PowerPathClosed`
+    /// ([`ChargePoint::power_path_closed`]) or `EnergyTransfer`
+    /// ([`ChargePoint::energy_transfer_started`]) or `ParkingBayOccupancy`
+    /// ([`ChargePoint::ev_detected`]). Reaching a later point on an already-open
+    /// transaction advances it instead of opening a second one.
+    ///
+    /// `DataSigned` cannot be modelled (the simulator has no signed meter value
+    /// to react to): [`ChargePoint::new`] refuses a configuration that lists it,
+    /// with a configuration error.
+    ///
+    /// This is the set the station **starts with**. The set it acts on is the
+    /// device-model variable `TxCtrlr.TxStartPoint`, which this field seeds and a
+    /// CSMS can change with `SetVariables` (rejecting `DataSigned` and unknown
+    /// members); read the current set with [`ChargePoint::tx_start_points`].
     ///
     /// Defaults to `[Authorized]` — the behavior the simulator has always had:
     /// the transaction opens on authorization ([`ChargePoint::start_transaction`]),
@@ -555,6 +652,52 @@ pub struct ChargePointConfig {
     /// deserializes (to `[Authorized]`) rather than failing to load.
     #[serde(default = "default_tx_start_points")]
     pub tx_start_points: Vec<TxStartStopPointEnumType>,
+    /// The OCPP 2.0.1 `TxStopPoint` set configured on this station — the
+    /// conditions whose ending ends the transaction (OCPP 2.0.1 Part 2, the
+    /// `TxCtrlr.TxStopPoint` device-model variable; Issue #605). Per the spec the
+    /// transaction ends as soon as **any** configured stop condition stops
+    /// holding, so each acted-on variant is an independent trigger:
+    ///
+    /// - `EVConnected` — releasing the cable ([`ChargePoint::unplug_cable`]) ends
+    ///   the transaction (`stoppedReason = EVDisconnected`,
+    ///   `triggerReason = EVDeparted`).
+    /// - `Authorized` — deauthorizing the session's token
+    ///   ([`ChargePoint::deauthorize`]) ends the transaction
+    ///   (`stoppedReason = DeAuthorized`, `triggerReason = Deauthorized`).
+    /// - `ParkingBayOccupancy` — the vehicle leaving the bay
+    ///   ([`ChargePoint::ev_departed`]) ends the transaction
+    ///   (`stoppedReason = EVDisconnected`, `triggerReason = EVDeparted`).
+    /// - `EnergyTransfer` — the charging state leaving `Charging` ends it.
+    /// - `PowerPathClosed` — the power path opening ends it. The power path is
+    ///   closed in `Charging` and `SuspendedEV` and energy flows only in
+    ///   `Charging`, so this is the state leaving those two for `EVConnected` or
+    ///   `SuspendedEVSE`.
+    ///
+    /// The last two act on the *change*: a transaction that never held the
+    /// condition (still `EVConnected`) is not ended by a move between states
+    /// that do not hold it. They fire from
+    /// [`ChargePoint::transition_charging_state`],
+    /// [`ChargePoint::energy_transfer_stopped`] and
+    /// [`ChargePoint::power_path_opened`], and end the transaction with
+    /// `triggerReason = ChargingStateChanged` and `stoppedReason = StoppedByEV`
+    /// when the new state is `SuspendedEV`, `Local` otherwise.
+    ///
+    /// `DataSigned` cannot be modelled: [`ChargePoint::new`] refuses a
+    /// configuration that lists it, with a configuration error.
+    ///
+    /// This is the set the station **starts with**. The set it acts on is the
+    /// device-model variable `TxCtrlr.TxStopPoint`, which this field seeds and a
+    /// CSMS can change with `SetVariables` (rejecting `DataSigned` and unknown
+    /// members); read the current set with [`ChargePoint::tx_stop_points`].
+    ///
+    /// Defaults to **empty** — the behavior the simulator has always had: a
+    /// transaction ends only through an explicit
+    /// [`ChargePoint::stop_transaction`] (or a command that calls it, such as
+    /// `RequestStopTransaction`, `UnlockConnector` or `Reset`). 2.0.1-only;
+    /// unused on the 1.6J path. `#[serde(default)]` so a persisted config
+    /// predating this field still deserializes.
+    #[serde(default)]
+    pub tx_stop_points: Vec<TxStartStopPointEnumType>,
     /// Transport configuration (not serialized; uses Default on deserialization)
     #[serde(skip)]
     pub transport_config: TransportConfig,
@@ -603,6 +746,7 @@ impl Default for ChargePointConfig {
             unlock_connector_outcome: UnlockConnectorOutcome::Unlock,
             local_auth_list_max_length: local_list::DEFAULT_LOCAL_AUTH_LIST_MAX_LENGTH,
             tx_start_points: default_tx_start_points(),
+            tx_stop_points: Vec::new(),
             // Offer exactly the subprotocol matching `protocol_version` rather
             // than the transport default (which lists both `ocpp1.6` and
             // `ocpp2.0.1` for the *server* side) — a CP must only offer a
@@ -610,9 +754,10 @@ impl Default for ChargePointConfig {
             // negotiate a version this client does not talk. The offered set is
             // derived from `protocol_version` via `subprotocols_for`, so the
             // handshake stays honest as the CP learns 2.0.1.
-            transport_config: TransportConfig {
-                sub_protocols: subprotocols_for(OcppVersion::V16J),
-                ..TransportConfig::default()
+            transport_config: {
+                let mut cfg = TransportConfig::default();
+                cfg.sub_protocols = subprotocols_for(OcppVersion::V16J);
+                cfg
             },
         }
     }
@@ -634,15 +779,6 @@ impl ChargePointConfig {
         };
         config.transport_config.sub_protocols = subprotocols_for(version);
         config
-    }
-
-    /// Whether the configured [`TxStartPoint`](Self::tx_start_points) set
-    /// includes `EVConnected` — i.e. plugging the cable *opens* the transaction
-    /// (the 2.0.1 plug-and-charge / delayed-authorization lifecycle) rather than
-    /// merely preceding an authorization-opened one (Issue #582).
-    fn tx_opens_on_cable_plug(&self) -> bool {
-        self.tx_start_points
-            .contains(&TxStartStopPointEnumType::EVConnected)
     }
 
     /// Build the OCPP 2.0.1 `BootNotification` request this Charge Point sends
@@ -681,6 +817,7 @@ impl ChargePointConfig {
 
 /// Charge point events
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum ChargePointEvent {
     /// Charge point started
     Started,
@@ -943,6 +1080,13 @@ enum RemoteCommand {
     /// `FirmwareStatusNotification(Downloading)` → `Downloaded` → `Installing`
     /// → `Installed`.
     UpdateFirmware,
+    /// Run a deferred OCPP 1.6J Security-extension side effect: the stream behind
+    /// an `Accepted` `GetLog` or `SignedUpdateFirmware`, the message an
+    /// `ExtendedTriggerMessage` asked for, or a `SecurityEventNotification`
+    /// (security whitepaper edition 2; see [`v16j_security`]). Queued off the
+    /// inbound-CALL path for the same reason as every other side effect: the
+    /// outbound CALLs must not re-enter the receive loop mid-dispatch.
+    V16jSecurity(v16j_security::SecurityCommand),
     /// Emit a `StatusNotification` CALL for a connector whose status changed as
     /// a local side effect of an inbound command — currently the `Reserved` /
     /// `Available` transitions behind an `Accepted` `ReserveNow` /
@@ -1003,10 +1147,12 @@ struct PendingAvailability {
 /// diagnostics-upload status from `GetDiagnostics`), and
 /// `FirmwareStatusNotification` (the CP tracks a firmware-update status from
 /// `UpdateFirmware`) are wired. The two `ExtendedTriggerMessage`-only triggers
-/// (`LogStatusNotification`, `SignChargePointCertificate`) are recognized but
-/// unimplemented by the simulator, so they report `NotImplemented`. The
-/// `matches!` gate means any future variant likewise defaults to
-/// `NotImplemented` until it grows a state machine.
+/// (`LogStatusNotification`, `SignChargePointCertificate`) are not valid in a
+/// plain `TriggerMessage` (the 1.6 schema does not list them), so they report
+/// `NotImplemented` here; the simulator implements them — with the other
+/// Security-extension triggers — behind `ExtendedTriggerMessage`
+/// ([`v16j_security`]). The `matches!` gate means any future variant likewise
+/// defaults to `NotImplemented` until it grows a state machine.
 fn trigger_message_supported(message: &MessageTrigger) -> bool {
     matches!(
         message,
@@ -1061,11 +1207,13 @@ impl TransportMessageHandler for CpHandler {
             Message::Call(c) => c,
             // CALLRESULT and CALLERROR are resolved by PendingCallMap in the
             // transport recv loop before handle_message is ever invoked.
-            Message::CallResult(_) | Message::CallError(_) => return Ok(None),
+            _ => return Ok(None),
         };
 
         let unique_id = call.unique_id.clone();
-        match self.dispatcher.read().await.dispatch(&call).await {
+        let dispatcher = self.dispatcher.read().await;
+        let version = dispatcher.ocpp_version();
+        match dispatcher.dispatch(&call).await {
             Ok(payload) => {
                 let result = CallResultMessage::new(unique_id, payload).map_err(|e| {
                     OcppError::Internal {
@@ -1075,7 +1223,7 @@ impl TransportMessageHandler for CpHandler {
                 Ok(Some(Message::CallResult(result)))
             }
             Err(e) => {
-                let (code, description) = ocpp_error_to_callerror_code(&e);
+                let (code, description) = ocpp_error_to_callerror_code(&e, version);
                 let err_msg = CallErrorMessage::new(unique_id, code, description, None);
                 Ok(Some(Message::CallError(err_msg)))
             }
@@ -1094,20 +1242,18 @@ impl TransportMessageHandler for CpHandler {
                     .event_sender
                     .send(ChargePointEvent::Disconnected { reason });
             }
-            TransportEvent::Error { error, .. } => {
-                error!("Transport error: {}", error);
-                let _ = self.event_sender.send(ChargePointEvent::Error {
-                    error: ChargePointError::TransportError(error.to_string()),
-                });
-            }
             _ => {}
         }
     }
 }
 
-/// Convert an `OcppError` to the appropriate OCPP CALLERROR code + description.
-fn ocpp_error_to_callerror_code(e: &OcppError) -> (CallErrorCode, String) {
-    match e {
+/// Convert an `OcppError` to the appropriate OCPP CALLERROR code + description,
+/// spelled as the station's `version` spells it (`FormatViolation` on 2.0.1).
+fn ocpp_error_to_callerror_code(
+    e: &OcppError,
+    version: Option<OcppVersion>,
+) -> (CallErrorCode, String) {
+    let (code, description) = match e {
         OcppError::NotSupported { feature } => (
             CallErrorCode::NotSupported,
             format!("Action '{}' not supported", feature),
@@ -1126,12 +1272,43 @@ fn ocpp_error_to_callerror_code(e: &OcppError) -> (CallErrorCode, String) {
         OcppError::Json { message } => (CallErrorCode::FormationViolation, message.clone()),
         OcppError::ProtocolViolation { message } => (CallErrorCode::ProtocolError, message.clone()),
         _ => (CallErrorCode::InternalError, e.to_string()),
+    };
+    match version {
+        Some(version) => (code.for_version(version), description),
+        None => (code, description),
     }
 }
 
 // ---------------------------------------------------------------------------
 // ChargePoint
 // ---------------------------------------------------------------------------
+
+/// A claim on closing one transaction, held for the whole of a
+/// [`ChargePoint::stop_transaction`]; dropping it releases the claim.
+struct TransactionCloseClaim {
+    closing: Arc<std::sync::Mutex<HashSet<i32>>>,
+    transaction_id: i32,
+}
+
+impl TransactionCloseClaim {
+    /// Claim `transaction_id`, or `None` if another stop already holds it.
+    fn acquire(closing: &Arc<std::sync::Mutex<HashSet<i32>>>, transaction_id: i32) -> Option<Self> {
+        let mut set = closing.lock().unwrap_or_else(|e| e.into_inner());
+        set.insert(transaction_id).then(|| Self {
+            closing: Arc::clone(closing),
+            transaction_id,
+        })
+    }
+}
+
+impl Drop for TransactionCloseClaim {
+    fn drop(&mut self) {
+        self.closing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.transaction_id);
+    }
+}
 
 /// Per-transaction state a `V201` charge point carries across the three
 /// `TransactionEvent`s of one charging session (slice 3b, Issue #423).
@@ -1171,17 +1348,20 @@ struct V201Session {
     /// — not the volatile auth cache — because a remotely-started transaction
     /// may hold no cache entry and cache *expiry* is not *deauthorization*.
     authorized: Arc<AtomicBool>,
-    /// Whether this transaction was **opened by plugging the cable in** under an
-    /// `EVConnected` `TxStartPoint` (Issue #582) rather than by authorization.
+    /// Whether this transaction was **opened by a physical lifecycle event before
+    /// authorization** — plugging the cable in under an `EVConnected`
+    /// `TxStartPoint` (Issue #582) or the power path closing under a
+    /// `PowerPathClosed` `TxStartPoint` (Issue #599) — rather than by
+    /// authorization.
     ///
-    /// Marks the plug-initiated lineage so the authorization step can be *folded*
-    /// onto it (Issue #595): `start_transaction` on a connector hosting a
-    /// plug-initiated session **advances** it (`EVConnected → Charging`, one
-    /// interim `TransactionEvent(Updated, triggerReason = Authorized)`) instead of
-    /// minting a second transaction, and a redundant authorization on an
-    /// already-advanced plug-initiated session is a silent no-op. `false` for a
-    /// transaction opened the long-standing way (authorization mints it), so that
-    /// path is left exactly as it was.
+    /// Marks the physically-initiated lineage so the authorization step can be
+    /// *folded* onto it (Issue #595): `start_transaction` on a connector hosting
+    /// such a session **advances** it (`EVConnected → Charging`, one interim
+    /// `TransactionEvent(Updated, triggerReason = Authorized)`) instead of minting
+    /// a second transaction, and a redundant authorization on an already-advanced
+    /// session is a silent no-op. `false` for a transaction opened the
+    /// long-standing way (authorization mints it), so that path is left exactly as
+    /// it was.
     plug_initiated: bool,
     /// The optional `groupIdToken` a `RequestStartTransaction` carried — the
     /// parent/group token the driver `idToken` belongs to (a fleet card, a
@@ -1260,6 +1440,21 @@ pub struct ChargePoint {
     /// is a single protocol version for its whole life, so these never collide
     /// with any CSMS-assigned 1.6J id.
     next_v201_transaction_id: Arc<AtomicI32>,
+    /// Transactions a [`stop_transaction`](Self::stop_transaction) is closing
+    /// right now. A stop claims its transaction here before anything else, so
+    /// two stop paths racing on one transaction (a driver stop, a TxStopPoint,
+    /// `UnlockConnector`, `Reset`) cannot both close it: the second gets
+    /// `NotFound`. The claim is released when the stop returns; after a failed
+    /// stop the transaction is still open and can be stopped again.
+    closing_transactions: Arc<std::sync::Mutex<HashSet<i32>>>,
+    /// Serializes the 2.0.1 charging-start hooks ([`plug_in_cable`](Self::plug_in_cable),
+    /// [`power_path_closed`](Self::power_path_closed),
+    /// [`energy_transfer_started`](Self::energy_transfer_started),
+    /// [`ev_detected`](Self::ev_detected)) across their "is a transaction open on
+    /// this EVSE? if not, open one" step, so two of them racing cannot open two
+    /// transactions on one EVSE. An authorization-opened start does not take it:
+    /// drive one EVSE from one task at a time.
+    v201_tx_open_lock: Arc<tokio::sync::Mutex<()>>,
     /// Deferred 2.0.1 `Reset(OnIdle)` awaiting the station going idle (slice 4c,
     /// Issue #431). The V201 `Reset` handler records the mapped [`ResetType`] here
     /// when it answers `Scheduled` (an `OnIdle` reset received mid-transaction);
@@ -1388,9 +1583,11 @@ pub struct ChargePoint {
     /// when the CSMS accepts the CSR, and correlated/cleared by the inbound
     /// `CertificateSigned` handler when the CA-signed chain is accepted — the
     /// marker that lets the delivery recognize itself as *this* request's answer
-    /// (solicited) versus an unsolicited chain. Idle on the 1.6J path (the
-    /// CP-initiated `SignCertificate` hook is V201-only). See
-    /// [`V201PendingCsrStore`].
+    /// (solicited) versus an unsolicited chain. Shared by both protocol versions:
+    /// [`request_sign_certificate`](Self::request_sign_certificate) (2.0.1) and
+    /// [`sign_certificate`](Self::sign_certificate) (1.6J Security extension)
+    /// record into it, each version's own `CertificateSigned` handler clears it.
+    /// See [`V201PendingCsrStore`].
     v201_pending_csr: Arc<V201PendingCsrStore>,
     /// Latest running total cost the CSMS has pushed per transaction id via the
     /// 2.0.1 `CostUpdated` message (Issue #502), keyed by the wire
@@ -1464,6 +1661,11 @@ pub struct ChargePoint {
     /// `TriggerMessage(FirmwareStatusNotification)` to report the latest status
     /// without re-running the update.
     firmware_status: Arc<RwLock<FirmwareStatus>>,
+    /// State of the OCPP 1.6J Security extension (security whitepaper edition 2):
+    /// the installed root certificates and the Charge Point certificate, the
+    /// in-flight `GetLog` upload and `SignedUpdateFirmware` rollout, and the
+    /// security log. Idle on a 2.0.1 charge point. See [`v16j_security`].
+    v16j_security: Arc<v16j_security::V16jSecurityState>,
     /// Installed Smart Charging profiles (OCPP 1.6J §5.16 / §5.2). Shared with
     /// the default `SetChargingProfile` / `ClearChargingProfile` handlers, which
     /// install and clear profiles per the spec's stacking rules. Read by the
@@ -1516,7 +1718,41 @@ impl ChargePoint {
     /// After construction, callers may override any default handler or add new
     /// ones via [`ChargePoint::on`] / [`ChargePoint::after`] before calling
     /// [`ChargePoint::start`].
+    ///
+    /// # Errors
+    ///
+    /// A configuration that cannot be honoured is refused with a
+    /// [`ChargePointError::ConfigurationError`]: a `tx_start_points` or
+    /// `tx_stop_points` list that names `DataSigned`, which the simulator cannot
+    /// model (it has no signed meter value to react to).
     pub fn new(config: ChargePointConfig) -> Result<Self> {
+        if !matches!(
+            config.protocol_version,
+            OcppVersion::V16J | OcppVersion::V201
+        ) {
+            return Err(ChargePointError::configuration(format!(
+                "protocol_version {} is not supported: the simulator speaks OCPP 1.6J and 2.0.1",
+                config.protocol_version
+            ))
+            .into());
+        }
+        // Transaction start and stop points are 2.0.1 settings; a 1.6J station
+        // ignores them.
+        for (field, points) in [
+            ("tx_start_points", &config.tx_start_points),
+            ("tx_stop_points", &config.tx_stop_points),
+        ] {
+            if config.protocol_version != OcppVersion::V201 {
+                break;
+            }
+            if let Some(point) = v201_device_model::unsupported_tx_point(points) {
+                return Err(ChargePointError::configuration(format!(
+                    "{field} lists {point:?}, which the charge point simulator cannot model"
+                ))
+                .into());
+            }
+        }
+
         let (event_sender, event_receiver) = mpsc::unbounded_channel();
 
         let mut connectors = HashMap::new();
@@ -1548,6 +1784,7 @@ impl ChargePoint {
             Some(Arc::new(match config.protocol_version {
                 OcppVersion::V16J => SchemaValidator::v16j(),
                 OcppVersion::V201 => SchemaValidator::v201(),
+                _ => unsupported_version!(),
             }))
         } else {
             None
@@ -1684,7 +1921,14 @@ impl ChargePoint {
         // representative standard profile; station-wide (no per-EVSE variables)
         // for now. Behind an `RwLock` so a future `SetVariables` write seam
         // (#458) can share and mutate it.
-        let v201_device_model = Arc::new(RwLock::new(V201DeviceModel::with_standard_profile()));
+        // The transaction start/stop points live in the model (`TxCtrlr`), seeded
+        // from the configuration, so `SetVariables` changes what the station acts
+        // on and the model is the only copy to keep in step.
+        let v201_device_model = {
+            let mut model = V201DeviceModel::with_standard_profile();
+            model.seed_tx_points(&config.tx_start_points, &config.tx_stop_points);
+            Arc::new(RwLock::new(model))
+        };
         let mut dispatcher = Self::build_default_dispatcher(
             config.protocol_version,
             config_store.clone(),
@@ -1715,6 +1959,25 @@ impl ChargePoint {
             pending_v201_reset.clone(),
             pending_v201_availability.clone(),
         );
+        // OCPP 1.6J Security extension (security whitepaper edition 2): the seven
+        // CSMS-to-CP handlers. 2.0.1 has its own handlers for the actions the two
+        // protocols share, and none for `ExtendedTriggerMessage` /
+        // `SignedUpdateFirmware`, so these are registered for 1.6J only.
+        let v16j_security = Arc::new(v16j_security::V16jSecurityState::new(
+            &config.central_system_url,
+        ));
+        if config.protocol_version == OcppVersion::V16J {
+            v16j_security::register_handlers(
+                &mut dispatcher,
+                &v16j_security::SecurityEnv {
+                    state: v16j_security.clone(),
+                    command_sender: command_sender.clone(),
+                    config_store: config_store.clone(),
+                    pending_csr: v201_pending_csr.clone(),
+                    connector_count: config.connector_count,
+                },
+            );
+        }
         if let Some(v) = &validator {
             dispatcher = dispatcher.with_validator(v.clone());
         }
@@ -1736,6 +1999,8 @@ impl ChargePoint {
             pending_v201_availability,
             command_sender,
             next_v201_transaction_id: Arc::new(AtomicI32::new(1)),
+            closing_transactions: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            v201_tx_open_lock: Arc::new(tokio::sync::Mutex::new(())),
             v201_sessions,
             v201_tx_profiles,
             v201_tx_default_profiles,
@@ -1758,6 +2023,7 @@ impl ChargePoint {
             command_consumer: Arc::new(RwLock::new(None)),
             diagnostics_status: Arc::new(RwLock::new(DiagnosticsStatus::Idle)),
             firmware_status: Arc::new(RwLock::new(FirmwareStatus::Idle)),
+            v16j_security,
             charging_profiles,
             data_transfer,
             local_list,
@@ -1944,6 +2210,7 @@ impl ChargePoint {
                     }
                 });
             }
+            _ => unsupported_version!(),
         }
 
         // ChangeConfiguration — write to ConfigurationStore
@@ -3148,10 +3415,9 @@ impl ChargePoint {
         // readable via `active_monitoring_base()`. Registered only on the V201 arm
         // — "SetMonitoringBase" has no 1.6J twin.
         //
-        // Decision / modeled seam: `All` and `FactoryDefault` are recorded and
-        // answered `Accepted`. `HardWiredOnly` is a modeled seam — the monitor
-        // store models only CSMS-installed monitors and has no hard-wired-monitor
-        // seam yet, so the station has no hard-wired set to activate. Rather than
+        // Decision: `All` and `FactoryDefault` are recorded and answered
+        // `Accepted`. The monitor store models only CSMS-installed monitors, so
+        // the station has no hard-wired set to activate for `HardWiredOnly`. Rather than
         // silently record a base it cannot honor, it answers `NotSupported` with a
         // `StatusInfoType` reason and leaves the stored base unchanged (the same
         // "a non-accept leaves state unchanged" shape as `SetMonitoringLevel`'s
@@ -3160,11 +3426,10 @@ impl ChargePoint {
         // CALL path (cheap, and must be visible to the CALLRESULT), serialized by
         // the model's write lock; nothing is queued.
         //
-        // Base is recorded, not yet **enforced**: selecting a base changes no
-        // monitor's activation today (there is no pre-configured / hard-wired
-        // monitor seam to gate). It is stored and readable so that seam can honor
-        // it later — mirroring how the reporting level (#503) and the monitor store
-        // (#494) landed before the emitters that read them. Ports
+        // The base is a stored selector with nothing to gate (#601, decided for
+        // 1.0): it chooses among pre-configured monitor sets and this station has
+        // none, so selecting a base changes no monitor's activation by
+        // construction. The reporting level (#503/#597) is the enforced gate. Ports
         // `ocpp.v201.call.SetMonitoringBase` →
         // `ocpp.v201.call_result.SetMonitoringBase`.
         if matches!(protocol_version, OcppVersion::V201) {
@@ -4040,6 +4305,7 @@ impl ChargePoint {
                     }
                 });
             }
+            _ => unsupported_version!(),
         }
 
         // TriggerMessage — acknowledge, then send the requested message as a real
@@ -4079,9 +4345,11 @@ impl ChargePoint {
             // OCPP 2.0.1 (Part 2, `TriggerMessage`). Ports
             // `ocpp.v201.call.TriggerMessage`: the `requestedMessage` is a
             // `MessageTriggerEnumType` and the response gains an optional
-            // `statusInfo`. The pure policy decision (`Accepted` for a message the
-            // simulator emits, `NotImplemented` otherwise) lives in `v201_command`
-            // (slice 5a, #434); this is the runtime wiring (slice 5b, #433). The
+            // `statusInfo`. The pure policy decision lives in `v201_command`
+            // (slice 5a, #434) — every current trigger is `Accepted`, with
+            // `NotImplemented` retained for a future spec-added trigger the
+            // simulator cannot originate; this is the runtime wiring (slice 5b,
+            // #433). The
             // request's optional `evse` scope is carried through to the side effect
             // (station-wide when omitted). Same off-CALL-path discipline and
             // `Err(_) => Rejected` capability outcome as the 1.6J handler.
@@ -4093,8 +4361,8 @@ impl ChargePoint {
                         let requested = req.requested_message;
                         let mut status = v201_command::v201_trigger_message_status(requested);
                         // Only an accepted trigger queues a side effect; a
-                        // `NotImplemented` message is recognized but has no emit
-                        // path, so nothing is enqueued. A failed enqueue (the
+                        // `NotImplemented` trigger (none today) is recognized but
+                        // has no emit path, so nothing is enqueued. A failed enqueue (the
                         // consumer has gone away, CP shutting down) downgrades to
                         // `Rejected` — the runtime capability outcome slice 5a
                         // leaves to the wiring layer — rather than accept-and-drop.
@@ -4114,6 +4382,7 @@ impl ChargePoint {
                     }
                 });
             }
+            _ => unsupported_version!(),
         }
 
         // GetDiagnostics — acknowledge with the file name the CP would upload,
@@ -4602,6 +4871,7 @@ impl ChargePoint {
                     }
                 });
             }
+            _ => unsupported_version!(),
         }
 
         // CancelReservation — the teardown counterpart to ReserveNow: the CSMS
@@ -4765,6 +5035,7 @@ impl ChargePoint {
                     }
                 });
             }
+            _ => unsupported_version!(),
         }
 
         // SetChargingProfile — install a Smart Charging profile on the station.
@@ -4927,6 +5198,7 @@ impl ChargePoint {
                     }
                 });
             }
+            _ => unsupported_version!(),
         }
 
         // ClearChargingProfile — the teardown counterpart to SetChargingProfile:
@@ -5033,6 +5305,7 @@ impl ChargePoint {
                     }
                 });
             }
+            _ => unsupported_version!(),
         }
 
         // GetCompositeSchedule — report the effective charging schedule for a
@@ -5210,6 +5483,7 @@ impl ChargePoint {
                     }
                 });
             }
+            _ => unsupported_version!(),
         }
 
         // ClearCache — empty the authorization cache, then accept (Issue #23).
@@ -5254,6 +5528,7 @@ impl ChargePoint {
                     }
                 });
             }
+            _ => unsupported_version!(),
         }
 
         // DataTransfer — route by (vendorId, messageId) through the registry.
@@ -5290,6 +5565,7 @@ impl ChargePoint {
                     async move { Ok(v201_data_transfer::dispatch(&data_transfer, &req)) }
                 });
             }
+            _ => unsupported_version!(),
         }
 
         // GetLocalListVersion — report the version of the Local Authorization
@@ -5329,6 +5605,7 @@ impl ChargePoint {
                     }
                 });
             }
+            _ => unsupported_version!(),
         }
 
         // SendLocalList — apply a Full or Differential update to the Local
@@ -5371,6 +5648,7 @@ impl ChargePoint {
                     }
                 });
             }
+            _ => unsupported_version!(),
         }
 
         d
@@ -5541,6 +5819,10 @@ impl ChargePoint {
             handle.abort();
         }
 
+        // Cancel the timer of a postponed secure firmware rollout (1.6J
+        // Security extension).
+        self.abort_v16j_security_tasks().await;
+
         // Disconnect from central system
         self.disconnect().await?;
 
@@ -5706,6 +5988,9 @@ impl ChargePoint {
                         }
                         RemoteCommand::UpdateFirmware => {
                             cp.run_firmware_update().await;
+                        }
+                        RemoteCommand::V16jSecurity(command) => {
+                            cp.run_v16j_security_command(command).await;
                         }
                         RemoteCommand::EmitConnectorStatus {
                             connector_id,
@@ -5995,6 +6280,7 @@ impl ChargePoint {
                     current_time,
                 })
             }
+            _ => unsupported_version!(),
         }
     }
 
@@ -6057,6 +6343,7 @@ impl ChargePoint {
         let first_connector = match self.config.protocol_version {
             OcppVersion::V16J => 0,
             OcppVersion::V201 => 1,
+            _ => unsupported_version!(),
         };
         for connector_id in first_connector..=self.config.connector_count {
             self.send_status_notification(
@@ -6133,6 +6420,7 @@ impl ChargePoint {
                 self.start_v201_meter_sampler(connector_id, transaction_id)
                     .await
             }
+            _ => unsupported_version!(),
         }
     }
 
@@ -6516,6 +6804,18 @@ impl ChargePoint {
     ///
     /// The caller is responsible for acting on the returned `status`; this
     /// method does not block the transaction flow by itself.
+    ///
+    /// # Both protocol versions
+    ///
+    /// The same call works on a 2.0.1 station, where step 3 sends the 2.0.1
+    /// `Authorize` (the tag as an `ISO14443` `idToken`, the token kind a
+    /// `TransactionEvent` uses for an `idTag`) and the answer is returned in the
+    /// 1.6J `IdTagInfo` shape: `Accepted`, `Blocked`, `Expired`, `Invalid` and
+    /// `ConcurrentTx` carry over, and the 2.0.1-only refusals (`NoCredit`,
+    /// `NotAllowedTypeEVSE`, `NotAtThisLocation`, `NotAtThisTime`, `Unknown`)
+    /// become `Invalid`; `groupIdToken` becomes `parentIdTag`, and
+    /// `cacheExpiryDateTime` becomes `expiryDate`. Use
+    /// [`authorize_v201`](Self::authorize_v201) for the full 2.0.1 answer.
     pub async fn authorize(&self, id_tag: &str) -> OcppResult<IdTagInfo> {
         // 1. Local Authorization List first: the CSMS-managed list takes
         //    precedence over the cache and the network (§4.1.3). A present,
@@ -6537,17 +6837,28 @@ impl ChargePoint {
             }
         }
 
-        // 3. Miss (or a cached non-accepted result): ask the CSMS.
-        match self
-            .call(AuthorizeRequest {
-                id_tag: id_tag.to_string(),
-            })
-            .await
-        {
-            Ok(response) => {
-                self.auth_cache.insert(id_tag, response.id_tag_info.clone());
-                Ok(response.id_tag_info)
-            }
+        // 3. Miss (or a cached non-accepted result): ask the CSMS, in the dialect
+        //    the station speaks. Both arms leave the fresh result in the cache.
+        let answer = match self.config.protocol_version {
+            OcppVersion::V16J => self
+                .call(AuthorizeRequest {
+                    id_tag: id_tag.to_string(),
+                })
+                .await
+                .map(|response| {
+                    self.auth_cache.insert(id_tag, response.id_tag_info.clone());
+                    response.id_tag_info
+                }),
+            OcppVersion::V201 => self
+                .authorize_v201(v201_transaction::id_token_of(id_tag))
+                .await
+                .map(|response| {
+                    v201_authorize::id_token_info_to_id_tag_info(&response.id_token_info)
+                }),
+            _ => unsupported_version!(),
+        };
+        match answer {
+            Ok(id_tag_info) => Ok(id_tag_info),
             // 4. CSMS unreachable: offline authorization decision.
             Err(OcppError::Timeout { .. }) => {
                 if self.config.offline_auth_stale_ok {
@@ -6652,10 +6963,11 @@ impl ChargePoint {
     /// operator (or a test) can confirm a `SignCertificate` the CSMS answered
     /// `Accepted` was recorded as outstanding — and that the paired, accepted
     /// `CertificateSigned` delivery later cleared it (correlated as *solicited*),
-    /// returning the station to idle. Always `None` on the 1.6J path (which has no
-    /// CP-initiated `SignCertificate` hook), whenever the station has originated no
-    /// CSR, after a `Rejected` request (which records nothing), and once an
-    /// accepted `CertificateSigned` has correlated and cleared the marker.
+    /// returning the station to idle. `None` whenever the station has originated no
+    /// CSR (via [`request_sign_certificate`](Self::request_sign_certificate) on
+    /// 2.0.1 or [`sign_certificate`](Self::sign_certificate) on 1.6J), after a
+    /// `Rejected` request (which records nothing), and once an accepted
+    /// `CertificateSigned` has correlated and cleared the marker.
     pub async fn pending_csr(&self) -> Option<v201_pending_csr::PendingCsr> {
         self.v201_pending_csr.pending().await
     }
@@ -7347,6 +7659,16 @@ impl ChargePoint {
     ///   `seqNo` is drawn from the transaction's shared monotonic `next_seq_no`
     ///   counter, so it interleaves cleanly with the periodic sampler's
     ///   `Updated` events and stays strictly between `Started` and `Ended`.
+    /// - **A real transition that stops a configured `TxStopPoint` condition** —
+    ///   leaving `Charging` under `EnergyTransfer`, or the power path opening
+    ///   (`Charging` / `SuspendedEV` → `SuspendedEVSE` here) under
+    ///   `PowerPathClosed` — ends the transaction instead: one
+    ///   `TransactionEvent(Ended, triggerReason = ChargingStateChanged)`,
+    ///   `stoppedReason = StoppedByEV` when `new_state` is `SuspendedEV` and
+    ///   `Local` otherwise, with the connector's latest energy reading as the
+    ///   `Transaction.End` value, through the same claimed close path as
+    ///   [`stop_transaction`](Self::stop_transaction). Reported as
+    ///   [`Ended`](ChargingStateChangeOutcome::Ended); no `Updated` is sent.
     ///
     /// The compare-and-emit runs under the session's own `charging_state`
     /// [`Mutex`], not the
@@ -7452,8 +7774,18 @@ impl ChargePoint {
     /// `start_transaction` call on a plug-opened session advances it to `Charging`
     /// instead of opening a second transaction — is done in
     /// `fold_authorization_onto_plug_open`
-    /// (Issue #595). Start-point variants beyond `EVConnected` (`PowerPathClosed`,
-    /// `EnergyTransfer`, …) are modeled in the config but not yet acted on.
+    /// (Issue #595). The `PowerPathClosed` and `EnergyTransfer` start points have
+    /// their own driver hooks, [`power_path_closed`](Self::power_path_closed)
+    /// (Issue #599) and [`energy_transfer_started`](Self::energy_transfer_started)
+    /// (Issue #603), and `ParkingBayOccupancy` has [`ev_detected`](Self::ev_detected);
+    /// `DataSigned` cannot be modelled and is refused in the config. The release
+    /// of the cable is [`unplug_cable`](Self::unplug_cable), which ends the
+    /// transaction under an `EVConnected` `TxStopPoint` (Issue #605).
+    ///
+    /// Moving a `Charging` / `SuspendedEV` session to `EVConnected` opens the
+    /// power path, so under a `PowerPathClosed` `TxStopPoint` (or `EnergyTransfer`,
+    /// from `Charging`) this call ends the transaction instead of reporting the
+    /// plug: [`Ended`](ChargingStateChangeOutcome::Ended).
     ///
     /// V201-only: `TransactionEvent` and its `chargingState` are 2.0.1
     /// constructs, so a call on a `V16J` station is refused with
@@ -7473,6 +7805,11 @@ impl ChargePoint {
         // `emit_transaction_state_change` resolves the live transaction and
         // reports `NoTransaction` — without emitting or burning a `seqNo` — when
         // none is open, so a fall-through to the open path below is clean.
+        // Held across the check and the open below (see `v201_tx_open_lock`).
+        let _opening = self.v201_tx_open_lock.lock().await;
+        // A session authorized while its vehicle was detected but not plugged in
+        // starts charging once the cable is in.
+        let awaiting_cable = self.authorized_without_cable(evse_id).await;
         let outcome = self
             .emit_transaction_state_change(
                 evse_id,
@@ -7480,13 +7817,20 @@ impl ChargePoint {
                 TriggerReasonEnumType::CablePluggedIn,
             )
             .await?;
+        if awaiting_cable && matches!(outcome, ChargingStateChangeOutcome::Emitted { .. }) {
+            self.energize_after_plug(evse_id).await?;
+        }
 
         // No transaction yet: under a `TxStartPoint` that includes `EVConnected`
         // the cable-plug *opens* the transaction (Issue #582); otherwise the plug
         // precedes the authorization-opened transaction and the inert
         // `NoTransaction` stands.
         match outcome {
-            ChargingStateChangeOutcome::NoTransaction if self.config.tx_opens_on_cable_plug() => {
+            ChargingStateChangeOutcome::NoTransaction
+                if self
+                    .tx_starts_on(TxStartStopPointEnumType::EVConnected)
+                    .await =>
+            {
                 self.open_transaction_on_cable_plug(evse_id).await
             }
             other => Ok(other),
@@ -7590,6 +7934,426 @@ impl ChargePoint {
         })
     }
 
+    /// Model the **power path closing** (the contactor closing / cable
+    /// energising) on a 2.0.1 station — the `PowerPathClosed` `TxStartPoint`
+    /// (OCPP 2.0.1 Part 2, `TxStartStopPointEnumType`; Issue #599).
+    ///
+    /// The sibling of [`plug_in_cable`](Self::plug_in_cable) (`EVConnected`,
+    /// #582) and [`transition_charging_state`](Self::transition_charging_state)
+    /// (#577): where plugging the cable models the pre-authorization
+    /// `EVConnected` phase, this models the point at which the EV and EVSE have
+    /// closed the power path and energy can flow — `chargingState = Charging`.
+    ///
+    /// # Outcome
+    ///
+    /// The configured [`TxStartPoint`](ChargePointConfig::tx_start_points) and the
+    /// EVSE's current state decide what the power-path-close does:
+    ///
+    /// - **A transaction is already open on `evse_id`** → the power-path-close is
+    ///   an interim advance on it, reusing the shared compare-and-advance core:
+    ///   a session still at `EVConnected` (an unclosed plug-open, #582) advances
+    ///   to `Charging` with one `TransactionEvent(Updated, ChargingStateChanged)`
+    ///   and reports [`Emitted`](ChargingStateChangeOutcome::Emitted); a session
+    ///   already `Charging` (the realistic ordering — authorization closed it
+    ///   first) is a silent [`Redundant`](ChargingStateChangeOutcome::Redundant)
+    ///   no-op — no CALL, no `seqNo` burned.
+    /// - **No transaction open and the `TxStartPoint` includes `PowerPathClosed`**
+    ///   → the power-path-close *opens* the transaction: one
+    ///   `TransactionEvent(Started, ChargingStateChanged, Charging)` at `seqNo 0`,
+    ///   reported as [`Opened`](ChargingStateChangeOutcome::Opened) with the
+    ///   station-chosen `transactionId`.
+    /// - **No transaction open and the `TxStartPoint` does *not* include
+    ///   `PowerPathClosed`** → nothing to report yet: inert
+    ///   [`NoTransaction`](ChargingStateChangeOutcome::NoTransaction), no CALL. A
+    ///   non-positive / unconfigured `evse_id` hosts no transaction and lands here
+    ///   too — never a panic.
+    ///
+    /// # Trigger reason
+    ///
+    /// `PowerPathClosed` is a [`TxStartStopPointEnumType`] value, not a
+    /// [`TriggerReasonEnumType`] one — there is no `PowerPathClosed` trigger. The
+    /// contactor closing *is* a charging-state change into `Charging`, so both the
+    /// opening `Started` and the interim `Updated` carry
+    /// `triggerReason = ChargingStateChanged`, mirroring how the `EVConnected`
+    /// start point names its physical event (`CablePluggedIn`).
+    ///
+    /// # Ordering note
+    ///
+    /// In a real plug-and-charge sequence authorization happens *before* the power
+    /// path closes, so by the time this hook is called the transaction is already
+    /// open and `Charging` (via [`start_transaction`](Self::start_transaction) or
+    /// a folded plug-open) and the power-path-close is a redundant no-op. The
+    /// *open* arm here models a station driven power-path-first (e.g. a
+    /// `PowerPathClosed`-only conformance exercise). A `start_transaction` arriving
+    /// after such an open still folds onto the one transaction (no second
+    /// `Started`), but the authorizing `idToken` rides only the `EVConnected →
+    /// Charging` fold edge, so it is not retroactively attached to a session the
+    /// power path already advanced to `Charging` — the same shape as the
+    /// `remoteStartId`-after-plug limitation #595 documents.
+    ///
+    /// V201-only: `TransactionEvent` and its `chargingState` are 2.0.1
+    /// constructs, so a call on a `V16J` station is refused with
+    /// [`OcppError::NotSupported`].
+    pub async fn power_path_closed(&self, evse_id: i32) -> OcppResult<ChargingStateChangeOutcome> {
+        if self.config.protocol_version != OcppVersion::V201 {
+            return Err(OcppError::NotSupported {
+                feature:
+                    "TransactionEvent(PowerPathClosed) is an OCPP 2.0.1 message; not available on a 1.6J station"
+                        .to_string(),
+            });
+        }
+
+        // If a transaction is already open on this EVSE, the power-path-close is
+        // an interim advance into `Charging` on it — the same per-session
+        // compare-and-advance `transition_charging_state` / `plug_in_cable` use:
+        // a real `EVConnected → Charging` edge emits one `Updated`, an already
+        // `Charging` session is a silent no-op. `emit_transaction_state_change`
+        // resolves the live transaction and reports `NoTransaction` — without
+        // emitting or burning a `seqNo` — when none is open, so a fall-through to
+        // the open path below is clean.
+        // Held across the check and the open below (see `v201_tx_open_lock`).
+        let _opening = self.v201_tx_open_lock.lock().await;
+        let outcome = self
+            .emit_transaction_state_change(
+                evse_id,
+                ChargingStateEnumType::Charging,
+                TriggerReasonEnumType::ChargingStateChanged,
+            )
+            .await?;
+
+        // No transaction yet: under a `TxStartPoint` that includes
+        // `PowerPathClosed` the power-path-close *opens* the transaction;
+        // otherwise there is nothing to report yet and the inert `NoTransaction`
+        // stands.
+        match outcome {
+            ChargingStateChangeOutcome::NoTransaction
+                if self
+                    .tx_starts_on(TxStartStopPointEnumType::PowerPathClosed)
+                    .await =>
+            {
+                self.open_transaction_on_charging_start(
+                    evse_id,
+                    TxStartStopPointEnumType::PowerPathClosed,
+                )
+                .await
+            }
+            other => Ok(other),
+        }
+    }
+
+    /// Model **energy starting to flow** on a 2.0.1 station — the
+    /// `EnergyTransfer` `TxStartPoint` (OCPP 2.0.1 Part 2,
+    /// `TxStartStopPointEnumType`; Issue #603).
+    ///
+    /// The last start point a plug-and-charge sequence reaches: after the cable is
+    /// plugged (`EVConnected`, [`plug_in_cable`](Self::plug_in_cable)), after
+    /// authorization, and after the contactor closes (`PowerPathClosed`,
+    /// [`power_path_closed`](Self::power_path_closed)), current actually begins to
+    /// flow — `chargingState = Charging`.
+    ///
+    /// # Outcome
+    ///
+    /// - **A transaction is already open on `evse_id`** → an interim advance into
+    ///   `Charging` through the shared compare-and-advance core: a session at
+    ///   `EVConnected`, `SuspendedEV` or `SuspendedEVSE` emits one
+    ///   `TransactionEvent(Updated, ChargingStateChanged, Charging)` and reports
+    ///   [`Emitted`](ChargingStateChangeOutcome::Emitted); a session already
+    ///   `Charging` is a silent [`Redundant`](ChargingStateChangeOutcome::Redundant)
+    ///   no-op — no CALL, no `seqNo` burned.
+    /// - **No transaction open and the `TxStartPoint` includes `EnergyTransfer`**
+    ///   → energy flowing *opens* the transaction: one
+    ///   `TransactionEvent(Started, ChargingStateChanged, Charging)` at `seqNo 0`,
+    ///   reported as [`Opened`](ChargingStateChangeOutcome::Opened). A later
+    ///   [`start_transaction`](Self::start_transaction) folds onto it rather than
+    ///   opening a second transaction.
+    /// - **No transaction open and `EnergyTransfer` is not a start point** →
+    ///   inert [`NoTransaction`](ChargingStateChangeOutcome::NoTransaction), no
+    ///   CALL. A non-positive / unconfigured `evse_id` lands here too — never a
+    ///   panic.
+    ///
+    /// # Trigger reason
+    ///
+    /// [`TriggerReasonEnumType`] has no `EnergyTransfer` member. Energy starting
+    /// to flow *is* the charging state becoming `Charging`, so both the opening
+    /// `Started` and the interim `Updated` carry
+    /// `triggerReason = ChargingStateChanged` — the same choice the
+    /// `PowerPathClosed` start point makes. `EnergyLimitReached` and the meter
+    /// triggers describe a limit or a sample, not the start of the flow, so they
+    /// would misreport the event.
+    ///
+    /// V201-only: a call on a `V16J` station is refused with
+    /// [`OcppError::NotSupported`].
+    pub async fn energy_transfer_started(
+        &self,
+        evse_id: i32,
+    ) -> OcppResult<ChargingStateChangeOutcome> {
+        if self.config.protocol_version != OcppVersion::V201 {
+            return Err(OcppError::NotSupported {
+                feature:
+                    "TransactionEvent(EnergyTransfer) is an OCPP 2.0.1 message; not available on a 1.6J station"
+                        .to_string(),
+            });
+        }
+
+        // An open transaction advances into `Charging` (or is a redundant no-op);
+        // with none open the core reports `NoTransaction` without emitting, so
+        // the open path below starts clean.
+        // Held across the check and the open below (see `v201_tx_open_lock`).
+        let _opening = self.v201_tx_open_lock.lock().await;
+        let outcome = self
+            .emit_transaction_state_change(
+                evse_id,
+                ChargingStateEnumType::Charging,
+                TriggerReasonEnumType::ChargingStateChanged,
+            )
+            .await?;
+
+        match outcome {
+            ChargingStateChangeOutcome::NoTransaction
+                if self
+                    .tx_starts_on(TxStartStopPointEnumType::EnergyTransfer)
+                    .await =>
+            {
+                self.open_transaction_on_charging_start(
+                    evse_id,
+                    TxStartStopPointEnumType::EnergyTransfer,
+                )
+                .await
+            }
+            other => Ok(other),
+        }
+    }
+
+    /// Open a fresh 2.0.1 transaction *as charging starts*, for a station whose
+    /// `TxStartPoint` includes `PowerPathClosed` (Issue #599) or `EnergyTransfer`
+    /// (Issue #603) — `start_point` names which one, for the log. Mint a
+    /// station-chosen `transactionId`, emit `TransactionEvent(Started,
+    /// triggerReason = ChargingStateChanged, chargingState = Charging)` at
+    /// `seqNo 0`, and record the [`active_transactions`](Self::active_transactions)
+    /// and [`V201Session`] (seeded `Charging`, `next_seq_no = 1`, **not yet
+    /// authorized**) that the rest of the lifecycle keys on.
+    ///
+    /// The charging-start twin of
+    /// [`open_transaction_on_cable_plug`](Self::open_transaction_on_cable_plug):
+    /// the opening event is the contactor closing or the current starting to
+    /// flow, so it carries no `idToken` and
+    /// no `Transaction.Begin` reading (the driver hook takes only the EVSE id; the
+    /// energy reading rides the periodic sampler once authorization folds). The
+    /// session opens `authorized = false` and `plug_initiated = true` so a later
+    /// [`start_transaction`](Self::start_transaction) folds onto this one
+    /// transaction rather than minting a second (see
+    /// [`fold_authorization_onto_plug_open`](Self::fold_authorization_onto_plug_open)).
+    ///
+    /// Only called from [`power_path_closed`](Self::power_path_closed) and
+    /// [`energy_transfer_started`](Self::energy_transfer_started) once they have
+    /// established there is no transaction already open on the EVSE. An `evse_id`
+    /// that maps to no connector on this station (non-positive, or unconfigured)
+    /// can host no transaction, so this is inert
+    /// ([`NoTransaction`](ChargingStateChangeOutcome::NoTransaction)) — never a
+    /// panic. The `Started` is sent *before* any state is recorded, so a failed
+    /// CALL leaves no dangling session.
+    async fn open_transaction_on_charging_start(
+        &self,
+        evse_id: i32,
+        start_point: TxStartStopPointEnumType,
+    ) -> OcppResult<ChargingStateChangeOutcome> {
+        // The charging start must land on a connector this station actually has.
+        // The flat 1.6J-inherited topology maps `evse_id → connectorId` directly;
+        // a non-positive (`ConnectorId::new` rejects `0`) or unconfigured id hosts
+        // nothing, so this is inert rather than minting a phantom transaction.
+        let connector_id = match u32::try_from(evse_id)
+            .ok()
+            .and_then(|id| ConnectorId::new(id).ok())
+        {
+            Some(cid) if self.connectors.read().await.contains_key(&cid) => cid,
+            _ => return Ok(ChargingStateChangeOutcome::NoTransaction),
+        };
+
+        // Mint the station-chosen transactionId from the same allocator as the
+        // authorization-opened and cable-plug paths, so ids never collide, and
+        // emit the opening `Started` before recording any state.
+        let transaction_id = self.next_v201_transaction_id.fetch_add(1, Ordering::SeqCst);
+        let txid_str = transaction_id.to_string();
+        let request = v201_transaction::transaction_event_started_on_power_path_close(
+            &v201_transaction::SessionRef {
+                transaction_id: &txid_str,
+                evse_id,
+                connector_id: 1,
+            },
+            &v201_now(),
+        );
+        // `call()` schema-validates both the request and the `.conf`; a transport
+        // / timeout / CALLERROR failure propagates and records no session, so the
+        // open is all-or-nothing.
+        let _ack = self.call(request).await?;
+
+        // Record the session first, then the active-transaction mapping, so a
+        // concurrent resolver never sees the mapping without its session (the
+        // resolver reads `active_transactions` then `v201_sessions`).
+        self.v201_sessions.write().await.insert(
+            transaction_id,
+            V201Session {
+                // No authorizing idTag yet — the power path closed, authorization
+                // (if any) folds on later.
+                id_tag: String::new(),
+                // `Started` took 0; the next event takes 1.
+                next_seq_no: Arc::new(AtomicI32::new(1)),
+                // The power path is closed but no token has been presented.
+                authorized: Arc::new(AtomicBool::new(false)),
+                // Physically initiated: a subsequent authorization folds onto this
+                // transaction rather than opening a second (#595/#599).
+                plug_initiated: true,
+                group_id_token: None,
+                // Opens `Charging` — the `Started` event just reported it.
+                charging_state: Arc::new(Mutex::new(ChargingStateEnumType::Charging)),
+            },
+        );
+        self.active_transactions
+            .write()
+            .await
+            .insert(transaction_id, connector_id);
+
+        info!(
+            evse_id,
+            transaction_id,
+            start_point = ?start_point,
+            "charging started at a configured TxStartPoint; \
+             opened transaction with TransactionEvent(Started, ChargingStateChanged, Charging)"
+        );
+
+        Ok(ChargingStateChangeOutcome::Opened {
+            transaction_id,
+            seq_no: 0,
+        })
+    }
+
+    /// Model **releasing the cable** on a 2.0.1 station — the end of the
+    /// `EVConnected` condition, which ends the transaction when `EVConnected` is
+    /// a configured [`TxStopPoint`](ChargePointConfig::tx_stop_points) (OCPP
+    /// 2.0.1 Part 2, `TxStartStopPointEnumType`; Issue #605).
+    ///
+    /// The counterpart of [`plug_in_cable`](Self::plug_in_cable).
+    ///
+    /// # Outcome
+    ///
+    /// - **No transaction open on `evse_id`** (or the EVSE does not exist) →
+    ///   [`NoTransaction`](TxStopPointOutcome::NoTransaction), nothing sent.
+    /// - **A transaction is open and `EVConnected` is a stop point** → the
+    ///   transaction ends through the normal close path
+    ///   ([`stop_transaction`](Self::stop_transaction)): one
+    ///   `TransactionEvent(Ended)` at the next `seqNo`, with
+    ///   `stoppedReason = EVDisconnected`, `triggerReason = EVDeparted` and the
+    ///   connector's latest energy reading as the `Transaction.End` value; the
+    ///   periodic sampler stops, the session is dropped and the connector goes
+    ///   `Finishing → Available`. Reported as [`Ended`](TxStopPointOutcome::Ended).
+    /// - **A transaction is open but `EVConnected` is not a stop point** (the
+    ///   default empty `TxStopPoint`) →
+    ///   [`NotAStopPoint`](TxStopPointOutcome::NotAStopPoint): the transaction
+    ///   continues and nothing is sent. The simulator does not model a
+    ///   transaction that stays open with the cable out (2.0.1's
+    ///   `StopTxOnEVSideDisconnect = false` case), so no `Updated` is reported
+    ///   for the release either.
+    ///
+    /// # Trigger reason
+    ///
+    /// `EVDeparted` is the 2.0.1 trigger for "the EV left the charging
+    /// station"; it is what [`reason_to_v201_trigger`](v201_transaction::reason_to_v201_trigger)
+    /// already maps the 1.6J `EVDisconnected` stop reason to.
+    /// `EVCommunicationLost` would claim a lost control-pilot signal with the
+    /// cable still in, and `StopAuthorized` a token presented to stop — neither
+    /// is a cable release.
+    ///
+    /// V201-only: a call on a `V16J` station is refused with
+    /// [`OcppError::NotSupported`] (1.6J stations report a cable release with
+    /// [`plug_out`](Self::plug_out) and `StopTransaction`).
+    pub async fn unplug_cable(&self, evse_id: i32) -> OcppResult<TxStopPointOutcome> {
+        if self.config.protocol_version != OcppVersion::V201 {
+            return Err(OcppError::NotSupported {
+                feature:
+                    "TxStopPoint(EVConnected) is an OCPP 2.0.1 transaction rule; not available on a 1.6J station"
+                        .to_string(),
+            });
+        }
+
+        let Some(transaction_id) = self.v201_transaction_on_evse(evse_id).await else {
+            return Ok(TxStopPointOutcome::NoTransaction);
+        };
+        if !self
+            .tx_stops_on(TxStartStopPointEnumType::EVConnected)
+            .await
+        {
+            info!(
+                evse_id,
+                transaction_id,
+                "cable released, but EVConnected is not a TxStopPoint; transaction continues"
+            );
+            return Ok(TxStopPointOutcome::NotAStopPoint);
+        }
+
+        self.end_transaction_at_stop_point(transaction_id, Reason::EVDisconnected, None)
+            .await?;
+        Ok(TxStopPointOutcome::Ended { transaction_id })
+    }
+
+    /// The live 2.0.1 transaction on `evse_id`, if any. `active_transactions`
+    /// maps `transactionId → ConnectorId` and the simulator's flat topology keys
+    /// an EVSE by its connector value, so a non-positive or unconfigured
+    /// `evse_id` simply matches nothing.
+    async fn v201_transaction_on_evse(&self, evse_id: i32) -> Option<i32> {
+        let active = self.active_transactions.read().await;
+        active
+            .iter()
+            .find_map(|(tid, cid)| (i64::from(cid.value()) == i64::from(evse_id)).then_some(*tid))
+    }
+
+    /// End `transaction_id` because a configured `TxStopPoint` condition stopped
+    /// holding (Issue #605): close it through the one close path every other stop
+    /// uses ([`stop_transaction`](Self::stop_transaction), which claims the
+    /// transaction first) with the connector's latest energy reading as the final
+    /// meter value.
+    ///
+    /// `end_reasons` is the `stoppedReason` / `triggerReason` pair of the `Ended`
+    /// event for a stop point whose reason the 1.6J `reason` cannot name (the
+    /// charging-state stop points report `StoppedByEV`); `None` derives both from
+    /// `reason`.
+    pub(crate) async fn end_transaction_at_stop_point(
+        &self,
+        transaction_id: i32,
+        reason: Reason,
+        end_reasons: Option<v201_transaction::EndReasons>,
+    ) -> OcppResult<()> {
+        let connector_id = self
+            .active_transactions
+            .read()
+            .await
+            .get(&transaction_id)
+            .copied();
+        let meter_stop = match connector_id {
+            Some(cid) => {
+                let connectors = self.connectors.read().await;
+                match connectors.get(&cid) {
+                    Some(connector) => connector.last_meter_reading().await.energy_wh,
+                    None => 0.0,
+                }
+            }
+            None => 0.0,
+        };
+        info!(
+            transaction_id,
+            reason = ?reason,
+            "configured TxStopPoint condition ended; ending transaction"
+        );
+        // Wh readings fit an i32 for any realistic session; `as` saturates
+        // rather than wrapping on an out-of-range value.
+        self.stop_transaction_with(
+            transaction_id,
+            meter_stop.round() as i32,
+            reason,
+            end_reasons,
+        )
+        .await
+    }
+
     /// Shared core behind [`transition_charging_state`](Self::transition_charging_state)
     /// (#577) and [`plug_in_cable`](Self::plug_in_cable) (#579): resolve the live
     /// transaction on `evse_id`, compare-and-set its `chargingState`, and — only
@@ -7600,9 +8364,16 @@ impl ChargePoint {
     /// validating `new_state` against the hook's allowed set; this core assumes a
     /// 2.0.1 station and a caller-approved target state.
     ///
+    /// When the change stops a condition of a configured `EnergyTransfer` or
+    /// `PowerPathClosed` `TxStopPoint` (see [`v201_tx_points::stop_point_end_reasons`]),
+    /// the transaction is ended instead and the outcome is
+    /// [`Ended`](ChargingStateChangeOutcome::Ended).
+    ///
     /// The compare-and-emit runs under the session's own `charging_state`
     /// [`Mutex`], not the `v201_sessions` map lock, so a redundant transition is
-    /// a true no-op and two concurrent transitions can't both emit; holding it
+    /// a true no-op and two concurrent transitions can't both emit (one that
+    /// waited while the other ended the transaction finds the session gone and
+    /// reports [`NoTransaction`](ChargingStateChangeOutcome::NoTransaction)); holding it
     /// across the send serializes only this connector's state changes (inherently
     /// sequential), never the whole station. On a transport/timeout/CALLERROR
     /// failure the modeled state is left unchanged (the `seqNo` is spent, as on
@@ -7644,6 +8415,17 @@ impl ChargePoint {
         // a redundant transition is a true no-op, and two concurrent transitions
         // can't both emit.
         let mut state = charging_state.lock().await;
+        // A transition that held this lock may have ended the transaction while
+        // we waited (a stop point); it leaves the state as it was, so check the
+        // session itself rather than report a change on an ended transaction.
+        if !self
+            .v201_sessions
+            .read()
+            .await
+            .contains_key(&transaction_id)
+        {
+            return Ok(ChargingStateChangeOutcome::NoTransaction);
+        }
         if *state == new_state {
             info!(
                 evse_id,
@@ -7651,6 +8433,28 @@ impl ChargePoint {
                 "charging-state transition is redundant (already in state); no TransactionEvent emitted"
             );
             return Ok(ChargingStateChangeOutcome::Redundant);
+        }
+
+        // A configured `EnergyTransfer` / `PowerPathClosed` TxStopPoint whose
+        // condition this change stops holding ends the transaction *instead of*
+        // reporting the change as an `Updated`: the `Ended` event says the new
+        // state. It goes through the claimed close path like every other stop, so
+        // a stop racing this one still closes the transaction once. A failed close
+        // leaves the transaction open in its old state, and the error propagates.
+        let stop_points = self.tx_stop_points().await;
+        if let Some(end_reasons) =
+            v201_tx_points::stop_point_end_reasons(&stop_points, *state, new_state)
+        {
+            self.end_transaction_at_stop_point(transaction_id, Reason::Local, Some(end_reasons))
+                .await?;
+            info!(
+                evse_id,
+                transaction_id,
+                from = ?*state,
+                to = ?new_state,
+                "charging-state change stopped a TxStopPoint condition; transaction ended"
+            );
+            return Ok(ChargingStateChangeOutcome::Ended { transaction_id });
         }
 
         let seq_no = next_seq_no.fetch_add(1, Ordering::SeqCst);
@@ -8000,6 +8804,7 @@ impl ChargePoint {
                 }
                 Ok(transaction_id)
             }
+            _ => unsupported_version!(),
         }
     }
 
@@ -8014,21 +8819,67 @@ impl ChargePoint {
     /// "stopped authorizing" transition the simulator otherwise has no input
     /// for.
     ///
-    /// The one behavior this unblocks is `UnlockConnector`: a still-authorized
-    /// session refuses the unlock (`OngoingAuthorizedTransaction`); once
-    /// deauthorized, an inbound `UnlockConnector` stops the transaction first
-    /// (reason `UnlockCommand`) and releases the cable. No-op on the 1.6J path
-    /// (which has no `V201Session`).
+    /// Two behaviors follow from it:
+    ///
+    /// - `UnlockConnector`: a still-authorized session refuses the unlock
+    ///   (`OngoingAuthorizedTransaction`); once deauthorized, an inbound
+    ///   `UnlockConnector` stops the transaction first (reason `UnlockCommand`)
+    ///   and releases the cable.
+    /// - `TxStopPoint` (Issue #605): when `Authorized` is a configured
+    ///   [`TxStopPoint`](ChargePointConfig::tx_stop_points), every transaction
+    ///   whose authorization this call ended is ended through
+    ///   [`stop_transaction`](Self::stop_transaction) — one
+    ///   `TransactionEvent(Ended, stoppedReason = DeAuthorized, triggerReason =
+    ///   Deauthorized)` each, with the connector's latest energy reading. A
+    ///   session that was not authorized (a plug-opened one awaiting its token)
+    ///   is not ended, since the `Authorized` condition never held. A failed close
+    ///   is logged and does not stop the others, and leaves that transaction
+    ///   open (deauthorized) for [`stop_transaction`](Self::stop_transaction)
+    ///   to end with reason `DeAuthorized`; the return value still counts the
+    ///   sessions deauthorized.
+    ///
+    /// Under an `Authorized` stop point this awaits one CSMS round trip per
+    /// transaction it ends, so call it from the driver side, not from inside a
+    /// dispatcher handler, which would hold up the receive loop that delivers
+    /// the replies.
+    ///
+    /// No-op on the 1.6J path (which has no `V201Session`).
     pub async fn deauthorize(&self, id_tag: &str) -> usize {
-        let sessions = self.v201_sessions.read().await;
         let mut flipped = 0;
-        for session in sessions.values() {
-            if session.id_tag == id_tag {
-                // Release-then-acquire so the unlock handler that later reads
-                // this flag sees a consistent view; a plain `store` suffices
-                // since the flag only ever moves authorized → deauthorized.
-                session.authorized.store(false, Ordering::SeqCst);
-                flipped += 1;
+        // Transactions whose authorization actually ended here (it held before
+        // this call), the candidates for an `Authorized` TxStopPoint.
+        let mut ended_authorization = Vec::new();
+        {
+            let sessions = self.v201_sessions.read().await;
+            for (transaction_id, session) in sessions.iter() {
+                if session.id_tag == id_tag {
+                    // `swap` both clears the flag the unlock handler reads and
+                    // tells us whether authorization held until now; the flag
+                    // only ever moves authorized → deauthorized.
+                    if session.authorized.swap(false, Ordering::SeqCst) {
+                        ended_authorization.push(*transaction_id);
+                    }
+                    flipped += 1;
+                }
+            }
+        }
+
+        // OCPP 2.0.1 TxStopPoint (Issue #605): under an `Authorized` stop point
+        // the end of authorization ends the transaction. The session map lock is
+        // released above, so the close path can take it.
+        if self.config.protocol_version == OcppVersion::V201
+            && self.tx_stops_on(TxStartStopPointEnumType::Authorized).await
+        {
+            for transaction_id in ended_authorization {
+                if let Err(e) = self
+                    .end_transaction_at_stop_point(transaction_id, Reason::DeAuthorized, None)
+                    .await
+                {
+                    warn!(
+                        transaction_id,
+                        "deauthorize: ending the transaction at the Authorized TxStopPoint failed: {e}"
+                    );
+                }
             }
         }
         flipped
@@ -8352,7 +9203,8 @@ impl ChargePoint {
     /// rather than open a second one. Resolving the live transaction on
     /// `connector_id`:
     ///
-    /// - **A plug-initiated session still at `EVConnected`** → advance it: emit
+    /// - **A plug-initiated session still at `EVConnected`** (or at `Idle`, opened
+    ///   by [`ev_detected`](Self::ev_detected) before the plug) → advance it: emit
     ///   one interim `TransactionEvent(Updated, chargingState = Charging,
     ///   triggerReason = Authorized)` (contrast
     ///   [`transition_charging_state`](Self::transition_charging_state)'s
@@ -8362,8 +9214,8 @@ impl ChargePoint {
     ///   [`energize_connector`](Self::energize_connector) tail. Returns
     ///   `Some(transaction_id)` — the existing id, no new one minted, no second
     ///   `Started`.
-    /// - **A plug-initiated session already past `EVConnected`** (a redundant
-    ///   second authorization) → a silent no-op: no event, no `seqNo`, returns the
+    /// - **A plug-initiated session already past `EVConnected` / `Idle`** (a
+    ///   redundant second authorization) → a silent no-op: no event, no `seqNo`, returns the
     ///   existing `Some(transaction_id)`.
     /// - **No plug-initiated session on the connector** (no plug-open, a
     ///   non-`EVConnected` start point so the plug opened nothing, a 1.6J station
@@ -8417,12 +9269,30 @@ impl ChargePoint {
             }
         };
 
-        // Compare-and-advance under the per-session state lock: only the
-        // `EVConnected → Charging` edge emits; a plug-opened session already past
-        // `EVConnected` is a redundant second authorization — a silent no-op.
-        {
+        // Compare-and-advance under the per-session state lock. A session waiting
+        // for authorization emits one `Updated(Authorized)`: a plugged-in one
+        // (`EVConnected`) advances to `Charging` and starts energising; one an
+        // `ev_detected` bay detection opened (`Idle`, no cable yet) stays `Idle`
+        // and starts charging when the cable is plugged in (`plug_in_cable`). A
+        // session already past that is a redundant second authorization — a
+        // silent no-op.
+        let plugged_in = {
             let mut state = charging_state.lock().await;
-            if *state != ChargingStateEnumType::EVConnected {
+            // A stop that held this lock may have ended the transaction while we
+            // waited; it leaves the state as it was, so check the session itself.
+            // The authorization then opens a fresh transaction the usual way.
+            if !self
+                .v201_sessions
+                .read()
+                .await
+                .contains_key(&transaction_id)
+            {
+                return Ok(None);
+            }
+            if !matches!(
+                *state,
+                ChargingStateEnumType::EVConnected | ChargingStateEnumType::Idle
+            ) {
                 info!(
                     connector_id = connector_id.value(),
                     transaction_id,
@@ -8442,14 +9312,21 @@ impl ChargePoint {
             )
             .await?;
 
-            // Emit the interim advance: `Updated`, `chargingState = Charging`,
-            // `triggerReason = Authorized`. `call()` schema-validates the request
+            // Emit the authorization: `Updated`, `triggerReason = Authorized`,
+            // the authorizing `idToken`, and `chargingState = Charging` when the
+            // cable is in (`Idle` otherwise). `call()` schema-validates the request
             // and the `.conf`; a transport/timeout/CALLERROR failure propagates and
-            // leaves the modeled state at `EVConnected` (the `seqNo` is spent, as on
-            // any emitted event), so the authorization can be retried.
+            // leaves the modeled state as it was (the `seqNo` is spent, as on any
+            // emitted event), so the authorization can be retried.
+            let plugged_in = *state == ChargingStateEnumType::EVConnected;
+            let new_state = if plugged_in {
+                ChargingStateEnumType::Charging
+            } else {
+                ChargingStateEnumType::Idle
+            };
             let seq_no = next_seq_no.fetch_add(1, Ordering::SeqCst);
             let txid_str = transaction_id.to_string();
-            let request = v201_transaction::transaction_event_state_transition(
+            let mut request = v201_transaction::transaction_event_state_transition(
                 &v201_transaction::SessionRef {
                     transaction_id: &txid_str,
                     evse_id: connector_id.value() as i32,
@@ -8457,36 +9334,42 @@ impl ChargePoint {
                 },
                 seq_no,
                 TriggerReasonEnumType::Authorized,
-                ChargingStateEnumType::Charging,
+                new_state,
                 &v201_now(),
             );
+            request.id_token = Some(v201_transaction::id_token_of(id_tag));
             let _ack = self.call(request).await?;
-            *state = ChargingStateEnumType::Charging;
-            // The session is now authorized: the cable may no longer be released
-            // without first stopping the transaction (`OngoingAuthorizedTransaction`).
-            authorized.store(true, Ordering::SeqCst);
+            *state = new_state;
+            // Capture the authorizing idToken / groupIdToken onto the session (the
+            // `Ended` event echoes the idToken; `transaction_group_id_token` reads
+            // the group) and mark it authorized under one map write guard.
+            // `deauthorize` matches `id_tag` and clears the flag under the map
+            // read guard, so it sees the session either before (old token, not
+            // authorized) or after (this token, authorized), never a mix that
+            // would let it miss the token it revokes. From here the cable may no
+            // longer be released without first stopping the transaction
+            // (`OngoingAuthorizedTransaction`). Lock order is per-session
+            // `charging_state` → `v201_sessions`; no production path takes them
+            // the other way. A stop racing us has removed the session, leaving
+            // nothing to capture.
+            {
+                let mut sessions = self.v201_sessions.write().await;
+                if let Some(session) = sessions.get_mut(&transaction_id) {
+                    session.id_tag = id_tag.to_string();
+                    session.group_id_token = group_id_token.clone();
+                }
+                authorized.store(true, Ordering::SeqCst);
+            }
 
             info!(
                 connector_id = connector_id.value(),
                 transaction_id,
                 seq_no,
-                "folded authorization onto plug-opened transaction; advanced \
-                 EVConnected -> Charging (Updated, Authorized)"
+                state = ?new_state,
+                "folded authorization onto a transaction opened before it (Updated, Authorized)"
             );
-        }
-
-        // Capture the authorizing idToken / groupIdToken onto the existing session
-        // so they travel with the live transaction (the `Ended` event echoes the
-        // idToken; `transaction_group_id_token` reads the group). Done after the
-        // emit, under a brief map write — a stop racing us only means the session is
-        // already gone, in which case there is nothing to capture.
-        {
-            let mut sessions = self.v201_sessions.write().await;
-            if let Some(session) = sessions.get_mut(&transaction_id) {
-                session.id_tag = id_tag.to_string();
-                session.group_id_token = group_id_token.clone();
-            }
-        }
+            plugged_in
+        };
 
         // A `RequestStartTransaction` that advanced a plug-opened session still
         // installs its `TxProfile` against the EVSE, exactly as `open_transaction`
@@ -8500,10 +9383,99 @@ impl ChargePoint {
         // Consume any reservation, drive the connector to Charging, and start the
         // periodic sampler — the same tail the authorization-opens path runs. The
         // transactionId → connector mapping is already recorded (from the plug-open).
-        self.energize_connector(connector_id, transaction_id)
-            .await?;
+        // Without a cable that waits for the plug-in (`energize_after_plug`).
+        if plugged_in {
+            self.energize_connector(connector_id, transaction_id)
+                .await?;
+        }
 
         Ok(Some(transaction_id))
+    }
+
+    /// Whether the transaction on `evse_id` was authorized while its vehicle
+    /// was detected but not yet plugged in (`Idle`, authorized): the session
+    /// [`energize_after_plug`](Self::energize_after_plug) starts charging.
+    async fn authorized_without_cable(&self, evse_id: i32) -> bool {
+        let transaction_id = {
+            let active = self.active_transactions.read().await;
+            active.iter().find_map(|(tid, cid)| {
+                (i64::from(cid.value()) == i64::from(evse_id)).then_some(*tid)
+            })
+        };
+        let Some(transaction_id) = transaction_id else {
+            return false;
+        };
+        let handles = {
+            let sessions = self.v201_sessions.read().await;
+            sessions
+                .get(&transaction_id)
+                .map(|session| (session.charging_state.clone(), session.authorized.clone()))
+        };
+        match handles {
+            Some((charging_state, authorized)) => {
+                authorized.load(Ordering::SeqCst)
+                    && *charging_state.lock().await == ChargingStateEnumType::Idle
+            }
+            None => false,
+        }
+    }
+
+    /// The cable of a session authorized before it was plugged in is now in
+    /// (`EVConnected`): advance it to `Charging` with one
+    /// `TransactionEvent(Updated, triggerReason = ChargingStateChanged)` and
+    /// start energising, as an authorization on a plugged-in session does.
+    async fn energize_after_plug(&self, evse_id: i32) -> OcppResult<()> {
+        let Some(connector_id) = u32::try_from(evse_id)
+            .ok()
+            .and_then(|id| ConnectorId::new(id).ok())
+        else {
+            return Ok(());
+        };
+        let transaction_id = {
+            let active = self.active_transactions.read().await;
+            active
+                .iter()
+                .find_map(|(tid, cid)| (*cid == connector_id).then_some(*tid))
+        };
+        let Some(transaction_id) = transaction_id else {
+            return Ok(());
+        };
+        let Some((charging_state, next_seq_no)) = ({
+            let sessions = self.v201_sessions.read().await;
+            sessions
+                .get(&transaction_id)
+                .map(|session| (session.charging_state.clone(), session.next_seq_no.clone()))
+        }) else {
+            return Ok(());
+        };
+        {
+            let mut state = charging_state.lock().await;
+            if *state != ChargingStateEnumType::EVConnected
+                || !self
+                    .v201_sessions
+                    .read()
+                    .await
+                    .contains_key(&transaction_id)
+            {
+                return Ok(());
+            }
+            let seq_no = next_seq_no.fetch_add(1, Ordering::SeqCst);
+            let txid_str = transaction_id.to_string();
+            let request = v201_transaction::transaction_event_state_transition(
+                &v201_transaction::SessionRef {
+                    transaction_id: &txid_str,
+                    evse_id,
+                    connector_id: 1,
+                },
+                seq_no,
+                TriggerReasonEnumType::ChargingStateChanged,
+                ChargingStateEnumType::Charging,
+                &v201_now(),
+            );
+            let _ack = self.call(request).await?;
+            *state = ChargingStateEnumType::Charging;
+        }
+        self.energize_connector(connector_id, transaction_id).await
     }
 
     /// The shared tail of a transaction start: consume any reservation on
@@ -8585,13 +9557,16 @@ impl ChargePoint {
     ///   no in-flight `Updated` can claim a number after it, then removes the
     ///   session record. A missing session (a stop racing an already-torn-down
     ///   transaction) is logged and the `Ended` event skipped rather than
-    ///   panicking — the stop path must never panic.
+    ///   panicking — the stop path must never panic. If the `Ended` CALL fails,
+    ///   the session is put back with its `seqNo` unspent, so the transaction
+    ///   stays open and a retried stop sends the same `Ended` again.
     async fn close_transaction(
         &self,
         connector_id: ConnectorId,
         transaction_id: i32,
         meter_stop: i32,
         reason: Reason,
+        end_reasons: Option<v201_transaction::EndReasons>,
     ) -> OcppResult<()> {
         match self.config.protocol_version {
             OcppVersion::V16J => {
@@ -8634,7 +9609,7 @@ impl ChargePoint {
 
                 let seq_no = session.next_seq_no.fetch_add(1, Ordering::SeqCst);
                 let txid_str = transaction_id.to_string();
-                let event = v201_transaction::transaction_event_ended(
+                let event = v201_transaction::transaction_event_ended_with(
                     &v201_transaction::SessionRef {
                         transaction_id: &txid_str,
                         evse_id: connector_id.value() as i32,
@@ -8643,11 +9618,23 @@ impl ChargePoint {
                     seq_no,
                     &session.id_tag,
                     meter_stop as f64,
-                    reason,
+                    end_reasons
+                        .unwrap_or_else(|| v201_transaction::EndReasons::from_reason(reason)),
                     &v201_now(),
                 );
-                self.call(event).await?;
+                if let Err(e) = self.call(event).await {
+                    // The CSMS has no confirmed `Ended`: keep the transaction
+                    // open so a retried stop sends it again, with the same
+                    // `seqNo` (the CSMS may have received the first one).
+                    session.next_seq_no.store(seq_no, Ordering::SeqCst);
+                    self.v201_sessions
+                        .write()
+                        .await
+                        .insert(transaction_id, session);
+                    return Err(e);
+                }
             }
+            _ => unsupported_version!(),
         }
         Ok(())
     }
@@ -8673,6 +9660,35 @@ impl ChargePoint {
         meter_stop: i32,
         reason: Reason,
     ) -> OcppResult<()> {
+        self.stop_transaction_with(transaction_id, meter_stop, reason, None)
+            .await
+    }
+
+    /// The body of [`stop_transaction`](Self::stop_transaction), the one path
+    /// every transaction ends through — it claims the transaction first, so
+    /// racing stops close it once.
+    ///
+    /// `end_reasons` overrides the `stoppedReason` / `triggerReason` of the 2.0.1
+    /// `Ended` event for a stop whose reason the 1.6J `reason` cannot name (the
+    /// `EnergyTransfer` / `PowerPathClosed` stop points report `StoppedByEV`);
+    /// `None` derives both from `reason`. Ignored on 1.6J.
+    async fn stop_transaction_with(
+        &self,
+        transaction_id: i32,
+        meter_stop: i32,
+        reason: Reason,
+        end_reasons: Option<v201_transaction::EndReasons>,
+    ) -> OcppResult<()> {
+        // Claim before the lookup: a stop that finished just before us has
+        // already removed the transaction, so we find nothing; one still running
+        // holds the claim, so we do not close the transaction a second time.
+        let _claim = TransactionCloseClaim::acquire(&self.closing_transactions, transaction_id)
+            .ok_or_else(|| OcppError::NotFound {
+                resource: format!(
+                    "active transaction with ID {} (another stop is closing it)",
+                    transaction_id
+                ),
+            })?;
         let connector_id = self
             .active_transactions
             .read()
@@ -8683,8 +9699,14 @@ impl ChargePoint {
                 resource: format!("active transaction with ID {}", transaction_id),
             })?;
 
-        self.close_transaction(connector_id, transaction_id, meter_stop, reason)
-            .await?;
+        self.close_transaction(
+            connector_id,
+            transaction_id,
+            meter_stop,
+            reason,
+            end_reasons,
+        )
+        .await?;
 
         // Transaction is wrapping up (Charging -> Finishing).
         self.send_status_notification(
@@ -9030,6 +10052,7 @@ impl ChargePoint {
                 })
                 .await?;
             }
+            _ => unsupported_version!(),
         }
 
         Ok(())
@@ -9131,11 +10154,12 @@ impl ChargePoint {
             }
             other @ (MessageTrigger::LogStatusNotification
             | MessageTrigger::SignChargePointCertificate) => {
-                // ExtendedTriggerMessage-only Security-extension triggers. The
-                // simulator has no LogStatusNotification / SignCertificate state
-                // machine, so `trigger_message_supported` reports them
-                // unsupported and they never reach here in normal flow; this arm
-                // keeps the match exhaustive and aligned with the gate.
+                // ExtendedTriggerMessage-only Security-extension triggers. A plain
+                // `TriggerMessage` cannot carry them, so `trigger_message_supported`
+                // reports them unsupported and they never reach here; the
+                // `ExtendedTriggerMessage` handler serves them through
+                // `v16j_security` instead. This arm keeps the match exhaustive and
+                // aligned with the gate.
                 warn!("TriggerMessage({other:?}): not implemented by the simulator");
             }
         }
@@ -10328,11 +11352,13 @@ impl TransportMessageHandler for ChargePoint {
     async fn handle_message(&self, message: Message) -> OcppResult<Option<Message>> {
         let call = match message {
             Message::Call(c) => c,
-            Message::CallResult(_) | Message::CallError(_) => return Ok(None),
+            _ => return Ok(None),
         };
 
         let unique_id = call.unique_id.clone();
-        match self.dispatcher.read().await.dispatch(&call).await {
+        let dispatcher = self.dispatcher.read().await;
+        let version = dispatcher.ocpp_version();
+        match dispatcher.dispatch(&call).await {
             Ok(payload) => {
                 let result = CallResultMessage::new(unique_id, payload).map_err(|e| {
                     OcppError::Internal {
@@ -10342,7 +11368,7 @@ impl TransportMessageHandler for ChargePoint {
                 Ok(Some(Message::CallResult(result)))
             }
             Err(e) => {
-                let (code, description) = ocpp_error_to_callerror_code(&e);
+                let (code, description) = ocpp_error_to_callerror_code(&e, version);
                 let err_msg = CallErrorMessage::new(unique_id, code, description, None);
                 Ok(Some(Message::CallError(err_msg)))
             }
@@ -10361,12 +11387,6 @@ impl TransportMessageHandler for ChargePoint {
                 let _ = self
                     .event_sender
                     .send(ChargePointEvent::Disconnected { reason });
-            }
-            TransportEvent::Error { error, .. } => {
-                error!("Transport error: {}", error);
-                let _ = self.event_sender.send(ChargePointEvent::Error {
-                    error: ChargePointError::TransportError(error.to_string()),
-                });
             }
             _ => {}
         }
@@ -10837,15 +11857,18 @@ mod tests {
     // --- dispatcher wiring tests ---
 
     #[tokio::test]
-    async fn dispatcher_has_19_default_handlers() {
+    async fn dispatcher_has_26_default_handlers() {
         let cp = ChargePoint::new(ChargePointConfig::default()).unwrap();
         // 10 Core Profile actions + GetDiagnostics + UpdateFirmware
         // (firmware-management, #69/#70) + ReserveNow + CancelReservation
         // (§5.14/§5.4, #71) + SetChargingProfile + ClearChargingProfile
         // (Smart Charging, §5.16/§5.2, #94) + GetCompositeSchedule
         // (Smart Charging, §5.x, #95) + GetLocalListVersion + SendLocalList
-        // (Local Authorization List, §5.x, #93).
-        assert_eq!(cp.handler_count().await, 19);
+        // (Local Authorization List, §5.x, #93) + the seven CSMS-initiated
+        // messages of the security extension (CertificateSigned,
+        // DeleteCertificate, ExtendedTriggerMessage, GetInstalledCertificateIds,
+        // GetLog, InstallCertificate, SignedUpdateFirmware).
+        assert_eq!(cp.handler_count().await, 26);
     }
 
     #[tokio::test]
@@ -13484,9 +14507,10 @@ mod tests {
 
     #[tokio::test]
     async fn v201_get_installed_certificate_ids_is_v201_only() {
-        // A 1.6J CP has no GetInstalledCertificateIds handler (no per-use trust
-        // model), so the v201-only action is unrouted → CallError, never a
-        // CallResult.
+        // A 1.6J CP answers GetInstalledCertificateIds with the security
+        // extension's handler, whose schema requires `certificateType`: the
+        // 2.0.1 request without it is refused (CallError), never answered by
+        // the 2.0.1 handler.
         let cp = ChargePoint::new(ChargePointConfig::for_version(OcppVersion::V16J)).unwrap();
         let resp = cp
             .handle_message(Message::Call(make_v201_get_installed_certificate_ids(None)))
@@ -13499,9 +14523,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v201_certificate_signed_is_v201_only() {
-        // A 1.6J CP has no CertificateSigned handler, so the v201-only action is
-        // unrouted → CallError, never a CallResult.
+    async fn v201_certificate_signed_on_a_1_6j_station_is_the_security_extensions() {
+        // A 1.6J CP answers CertificateSigned with the security extension's
+        // handler (the request without `certificateType` is also a valid 1.6J
+        // one): the chain becomes the 1.6J Charge Point certificate.
         let cp = ChargePoint::new(ChargePointConfig::for_version(OcppVersion::V16J)).unwrap();
         let resp = cp
             .handle_message(Message::Call(make_v201_certificate_signed(
@@ -13511,9 +14536,10 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            matches!(resp, Some(Message::CallError(_))),
-            "a 1.6J CP does not answer CertificateSigned with a CallResult, got: {resp:?}"
+            matches!(resp, Some(Message::CallResult(_))),
+            "the 1.6J security extension answers CertificateSigned, got: {resp:?}"
         );
+        assert!(cp.charge_point_certificate().await.is_some());
     }
 
     #[test]
@@ -14978,6 +16004,1987 @@ mod tests {
             .is_none());
     }
 
+    // --- power_path_closed() acts on the PowerPathClosed TxStartPoint (#599) ---
+    //
+    // On a station whose configured TxStartPoint includes PowerPathClosed the
+    // contactor-close *opens* the transaction (Started, ChargingStateChanged,
+    // Charging, seqNo 0) when none is open, and *advances* an already-open one
+    // (EVConnected -> Charging, Updated, seqNo N) reusing the shared
+    // compare-and-advance core — an already-Charging session is a silent no-op.
+    // With no PowerPathClosed start point the power-path-close opens nothing.
+
+    /// A V201 config whose `TxStartPoint` is `[PowerPathClosed]`, pointed at
+    /// `addr`, so closing the power path opens the transaction.
+    fn power_path_closed_v201_config(addr: std::net::SocketAddr) -> ChargePointConfig {
+        ChargePointConfig {
+            central_system_url: format!("ws://{addr}"),
+            tx_start_points: vec![TxStartStopPointEnumType::PowerPathClosed],
+            ..ChargePointConfig::for_version(OcppVersion::V201)
+        }
+    }
+
+    #[tokio::test]
+    async fn power_path_closed_opens_transaction_under_power_path_closed_start_point() {
+        let (addr, mut rx) = spawn_mock_csms_capturing(transaction_event_routes()).await;
+        let cp = ChargePoint::new(power_path_closed_v201_config(addr)).unwrap();
+        cp.connect().await.unwrap();
+
+        // No transaction is open yet: the power-path-close *opens* one as its
+        // Started event, at Charging.
+        let transaction_id = match cp.power_path_closed(1).await.unwrap() {
+            ChargingStateChangeOutcome::Opened {
+                transaction_id,
+                seq_no,
+            } => {
+                assert_eq!(seq_no, 0, "the opening Started takes seqNo 0");
+                transaction_id
+            }
+            other => panic!("expected the power-path-close to open a transaction, got {other:?}"),
+        };
+
+        // The wire carries a Started (not an interim Updated) at Charging, under
+        // the ChargingStateChanged trigger (there is no PowerPathClosed trigger).
+        let payload = recv_transaction_event(&mut rx).await;
+        assert_eq!(payload["eventType"], "Started");
+        assert_eq!(payload["triggerReason"], "ChargingStateChanged");
+        assert_eq!(payload["seqNo"], 0);
+        assert_eq!(payload["transactionInfo"]["chargingState"], "Charging");
+        // Pre-authorization open: no idToken; the driver hook carries no meter
+        // start, so no Transaction.Begin reading rides the open.
+        assert!(
+            payload.get("idToken").is_none(),
+            "a power-path-close open performs no authorization"
+        );
+        assert!(
+            payload.get("meterValue").is_none(),
+            "the power-path-close driver hook stamps no meter reading"
+        );
+
+        // The session + active-transaction records are seeded Charging /
+        // unauthorized / seqNo-from-1, ready for a later authorization to fold on.
+        assert_eq!(
+            cp.active_transactions.read().await.get(&transaction_id),
+            Some(&ConnectorId::new(1).unwrap())
+        );
+        let sessions = cp.v201_sessions.read().await;
+        let session = sessions.get(&transaction_id).expect("session recorded");
+        assert_eq!(
+            *session.charging_state.lock().await,
+            ChargingStateEnumType::Charging
+        );
+        assert!(
+            !session.authorized.load(Ordering::SeqCst),
+            "the power path is closed but no token has been presented"
+        );
+        assert!(
+            session.id_tag.is_empty(),
+            "no authorizing idTag is captured at power-path-close time"
+        );
+    }
+
+    #[tokio::test]
+    async fn power_path_closed_default_start_point_does_not_open_transaction() {
+        // Default TxStartPoint is [Authorized]: a power-path-close with no open
+        // transaction and no PowerPathClosed start point opens nothing.
+        let (addr, mut rx) = spawn_mock_csms_capturing(transaction_event_routes()).await;
+        let cp = ChargePoint::new(ChargePointConfig {
+            central_system_url: format!("ws://{addr}"),
+            ..ChargePointConfig::for_version(OcppVersion::V201)
+        })
+        .unwrap();
+        cp.connect().await.unwrap();
+
+        assert_eq!(
+            cp.power_path_closed(1).await.unwrap(),
+            ChargingStateChangeOutcome::NoTransaction
+        );
+        assert!(cp.v201_sessions.read().await.is_empty());
+        assert!(cp.active_transactions.read().await.is_empty());
+        let saw_event = tokio::time::timeout(std::time::Duration::from_millis(300), async {
+            loop {
+                match rx.recv().await {
+                    Some((action, _)) if action == "TransactionEvent" => break true,
+                    Some(_) => continue,
+                    None => break false,
+                }
+            }
+        })
+        .await;
+        assert!(
+            saw_event.is_err(),
+            "a power-path-close with no PowerPathClosed start point emits no TransactionEvent"
+        );
+    }
+
+    #[tokio::test]
+    async fn power_path_closed_invalid_evse_is_inert_under_power_path_closed_start_point() {
+        // Even with a PowerPathClosed start point, a non-positive / unconfigured
+        // evse_id hosts no transaction, so the open path is inert (no panic).
+        let cp = ChargePoint::new(ChargePointConfig {
+            tx_start_points: vec![TxStartStopPointEnumType::PowerPathClosed],
+            ..ChargePointConfig::for_version(OcppVersion::V201)
+        })
+        .unwrap();
+        // evse 0 is not a valid connector; evse 99 is not configured (count = 2).
+        assert_eq!(
+            cp.power_path_closed(0).await.unwrap(),
+            ChargingStateChangeOutcome::NoTransaction
+        );
+        assert_eq!(
+            cp.power_path_closed(99).await.unwrap(),
+            ChargingStateChangeOutcome::NoTransaction
+        );
+        assert!(cp.v201_sessions.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn power_path_closed_advances_open_ev_connected_transaction() {
+        // A transaction already open at EVConnected (a plug-open awaiting its
+        // power path): the power-path-close advances it to Charging as one interim
+        // Updated (ChargingStateChanged), not a second Started.
+        let (addr, mut rx) = spawn_mock_csms_capturing(transaction_event_routes()).await;
+        let cp = ChargePoint::new(power_path_closed_v201_config(addr)).unwrap();
+        cp.connect().await.unwrap();
+        let transaction_id =
+            insert_live_v201_session_in_state(&cp, 1, ChargingStateEnumType::EVConnected).await;
+
+        assert_eq!(
+            cp.power_path_closed(1).await.unwrap(),
+            ChargingStateChangeOutcome::Emitted { seq_no: 1 }
+        );
+        let payload = recv_transaction_event(&mut rx).await;
+        assert_eq!(payload["eventType"], "Updated");
+        assert_eq!(payload["triggerReason"], "ChargingStateChanged");
+        assert_eq!(payload["seqNo"], 1);
+        assert_eq!(payload["transactionInfo"]["chargingState"], "Charging");
+
+        // One physical session stays one transaction: no new id was minted.
+        assert_eq!(cp.active_transactions.read().await.len(), 1);
+        let sessions = cp.v201_sessions.read().await;
+        let session = sessions.get(&transaction_id).expect("same transaction");
+        assert_eq!(
+            *session.charging_state.lock().await,
+            ChargingStateEnumType::Charging
+        );
+    }
+
+    #[tokio::test]
+    async fn power_path_closed_when_already_charging_is_a_noop() {
+        // The realistic ordering: authorization has already driven the session to
+        // Charging, so the subsequent power-path-close is a silent no-op — no
+        // event, no seqNo burned.
+        let (addr, mut rx) = spawn_mock_csms_capturing(transaction_event_routes()).await;
+        let cp = ChargePoint::new(power_path_closed_v201_config(addr)).unwrap();
+        cp.connect().await.unwrap();
+        insert_live_v201_session_in_state(&cp, 1, ChargingStateEnumType::Charging).await;
+
+        assert_eq!(
+            cp.power_path_closed(1).await.unwrap(),
+            ChargingStateChangeOutcome::Redundant
+        );
+
+        // A real suspend afterwards still uses seqNo 1 (none was burned), and is
+        // the only event to reach the wire.
+        assert_eq!(
+            cp.transition_charging_state(1, ChargingStateEnumType::SuspendedEV)
+                .await
+                .unwrap(),
+            ChargingStateChangeOutcome::Emitted { seq_no: 1 }
+        );
+        let payload = recv_transaction_event(&mut rx).await;
+        assert_eq!(payload["seqNo"], 1);
+        assert_eq!(payload["transactionInfo"]["chargingState"], "SuspendedEV");
+    }
+
+    #[tokio::test]
+    async fn power_path_closed_opened_transaction_full_lifecycle_seq_monotonic() {
+        // The power-path-opened lifecycle: power-path-close opens (Started,
+        // Charging, seqNo 0) → stop closes Idle (Ended, seqNo 1). seqNo is strictly
+        // monotonic end to end.
+        let (addr, mut rx) = spawn_mock_csms_capturing(transaction_event_routes()).await;
+        let cp = ChargePoint::new(power_path_closed_v201_config(addr)).unwrap();
+        cp.connect().await.unwrap();
+
+        let transaction_id = match cp.power_path_closed(1).await.unwrap() {
+            ChargingStateChangeOutcome::Opened { transaction_id, .. } => transaction_id,
+            other => panic!("expected Opened, got {other:?}"),
+        };
+        let started = recv_transaction_event(&mut rx).await;
+        assert_eq!(started["eventType"], "Started");
+        assert_eq!(started["seqNo"], 0);
+        assert_eq!(started["transactionInfo"]["chargingState"], "Charging");
+
+        cp.stop_transaction(transaction_id, 1500, Reason::Local)
+            .await
+            .unwrap();
+        let ended = recv_transaction_event(&mut rx).await;
+        assert_eq!(ended["eventType"], "Ended");
+        assert_eq!(ended["seqNo"], 1);
+        assert_eq!(ended["transactionInfo"]["chargingState"], "Idle");
+
+        assert!(cp.v201_sessions.read().await.get(&transaction_id).is_none());
+        assert!(cp
+            .active_transactions
+            .read()
+            .await
+            .get(&transaction_id)
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn power_path_closed_is_v201_only() {
+        // A 1.6J station has no TransactionEvent / chargingState path.
+        let cp = ChargePoint::new(ChargePointConfig::default()).unwrap();
+        assert!(matches!(
+            cp.power_path_closed(1).await,
+            Err(OcppError::NotSupported { .. })
+        ));
+    }
+
+    // --- EnergyTransfer TxStartPoint (#603) ---
+
+    /// A V201 config whose `TxStartPoint` is `[EnergyTransfer]`, pointed at
+    /// `addr`, so energy starting to flow opens the transaction.
+    fn energy_transfer_v201_config(addr: std::net::SocketAddr) -> ChargePointConfig {
+        ChargePointConfig {
+            central_system_url: format!("ws://{addr}"),
+            tx_start_points: vec![TxStartStopPointEnumType::EnergyTransfer],
+            ..ChargePointConfig::for_version(OcppVersion::V201)
+        }
+    }
+
+    /// Wait briefly and report whether any `TransactionEvent` reached the mock
+    /// CSMS — for the "nothing was sent" assertions.
+    async fn saw_transaction_event(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<(String, serde_json::Value)>,
+    ) -> bool {
+        tokio::time::timeout(std::time::Duration::from_millis(300), async {
+            loop {
+                match rx.recv().await {
+                    Some((action, _)) if action == "TransactionEvent" => break true,
+                    Some(_) => continue,
+                    None => break false,
+                }
+            }
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    #[tokio::test]
+    async fn energy_transfer_started_opens_transaction_under_energy_transfer_start_point() {
+        let (addr, mut rx) = spawn_mock_csms_capturing(transaction_event_routes()).await;
+        let cp = ChargePoint::new(energy_transfer_v201_config(addr)).unwrap();
+        cp.connect().await.unwrap();
+
+        let transaction_id = match cp.energy_transfer_started(1).await.unwrap() {
+            ChargingStateChangeOutcome::Opened {
+                transaction_id,
+                seq_no,
+            } => {
+                assert_eq!(seq_no, 0, "the opening Started takes seqNo 0");
+                transaction_id
+            }
+            other => panic!("expected energy transfer to open a transaction, got {other:?}"),
+        };
+
+        // A Started at Charging under ChargingStateChanged (there is no
+        // EnergyTransfer trigger), with no idToken and no meter reading.
+        let payload = recv_transaction_event(&mut rx).await;
+        assert_eq!(payload["eventType"], "Started");
+        assert_eq!(payload["triggerReason"], "ChargingStateChanged");
+        assert_eq!(payload["seqNo"], 0);
+        assert_eq!(payload["transactionInfo"]["chargingState"], "Charging");
+        assert!(payload.get("idToken").is_none());
+        assert!(payload.get("meterValue").is_none());
+
+        // Seeded unauthorized and physically initiated, so a later
+        // authorization folds onto this one transaction.
+        let sessions = cp.v201_sessions.read().await;
+        let session = sessions.get(&transaction_id).expect("session recorded");
+        assert!(!session.authorized.load(Ordering::SeqCst));
+        assert!(session.plug_initiated);
+        assert_eq!(
+            *session.charging_state.lock().await,
+            ChargingStateEnumType::Charging
+        );
+    }
+
+    #[tokio::test]
+    async fn energy_transfer_started_default_start_point_does_not_open_transaction() {
+        let (addr, mut rx) = spawn_mock_csms_capturing(transaction_event_routes()).await;
+        let cp = ChargePoint::new(ChargePointConfig {
+            central_system_url: format!("ws://{addr}"),
+            ..ChargePointConfig::for_version(OcppVersion::V201)
+        })
+        .unwrap();
+        cp.connect().await.unwrap();
+
+        assert_eq!(
+            cp.energy_transfer_started(1).await.unwrap(),
+            ChargingStateChangeOutcome::NoTransaction
+        );
+        assert!(cp.v201_sessions.read().await.is_empty());
+        assert!(!saw_transaction_event(&mut rx).await);
+    }
+
+    #[tokio::test]
+    async fn charging_start_points_open_only_their_own_event() {
+        // Each charging start point is its own condition: a power-path-close does
+        // not open an EnergyTransfer-only station's transaction, and energy
+        // flowing does not open a PowerPathClosed-only station's transaction.
+        let energy_only = ChargePoint::new(ChargePointConfig {
+            tx_start_points: vec![TxStartStopPointEnumType::EnergyTransfer],
+            ..ChargePointConfig::for_version(OcppVersion::V201)
+        })
+        .unwrap();
+        assert_eq!(
+            energy_only.power_path_closed(1).await.unwrap(),
+            ChargingStateChangeOutcome::NoTransaction
+        );
+        let power_path_only = ChargePoint::new(ChargePointConfig {
+            tx_start_points: vec![TxStartStopPointEnumType::PowerPathClosed],
+            ..ChargePointConfig::for_version(OcppVersion::V201)
+        })
+        .unwrap();
+        assert_eq!(
+            power_path_only.energy_transfer_started(1).await.unwrap(),
+            ChargingStateChangeOutcome::NoTransaction
+        );
+    }
+
+    #[tokio::test]
+    async fn energy_transfer_started_invalid_evse_is_inert() {
+        let cp = ChargePoint::new(ChargePointConfig {
+            tx_start_points: vec![TxStartStopPointEnumType::EnergyTransfer],
+            ..ChargePointConfig::for_version(OcppVersion::V201)
+        })
+        .unwrap();
+        for evse_id in [0, -3, 99] {
+            assert_eq!(
+                cp.energy_transfer_started(evse_id).await.unwrap(),
+                ChargingStateChangeOutcome::NoTransaction
+            );
+        }
+        assert!(cp.v201_sessions.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn energy_transfer_started_resumes_a_suspended_transaction() {
+        // An open transaction suspended by the EV: energy flowing again advances
+        // it to Charging with one interim Updated, not a second Started.
+        let (addr, mut rx) = spawn_mock_csms_capturing(transaction_event_routes()).await;
+        let cp = ChargePoint::new(energy_transfer_v201_config(addr)).unwrap();
+        cp.connect().await.unwrap();
+        let transaction_id =
+            insert_live_v201_session_in_state(&cp, 1, ChargingStateEnumType::SuspendedEV).await;
+
+        assert_eq!(
+            cp.energy_transfer_started(1).await.unwrap(),
+            ChargingStateChangeOutcome::Emitted { seq_no: 1 }
+        );
+        let payload = recv_transaction_event(&mut rx).await;
+        assert_eq!(payload["eventType"], "Updated");
+        assert_eq!(payload["triggerReason"], "ChargingStateChanged");
+        assert_eq!(payload["transactionInfo"]["chargingState"], "Charging");
+        assert_eq!(
+            payload["transactionInfo"]["transactionId"],
+            transaction_id.to_string()
+        );
+        assert_eq!(cp.active_transactions.read().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn energy_transfer_started_when_already_charging_is_a_noop() {
+        let (addr, mut rx) = spawn_mock_csms_capturing(transaction_event_routes()).await;
+        let cp = ChargePoint::new(energy_transfer_v201_config(addr)).unwrap();
+        cp.connect().await.unwrap();
+        insert_live_v201_session_in_state(&cp, 1, ChargingStateEnumType::Charging).await;
+
+        assert_eq!(
+            cp.energy_transfer_started(1).await.unwrap(),
+            ChargingStateChangeOutcome::Redundant
+        );
+        assert!(!saw_transaction_event(&mut rx).await);
+    }
+
+    #[tokio::test]
+    async fn energy_transfer_started_is_v201_only() {
+        let cp = ChargePoint::new(ChargePointConfig::default()).unwrap();
+        assert!(matches!(
+            cp.energy_transfer_started(1).await,
+            Err(OcppError::NotSupported { .. })
+        ));
+    }
+
+    // --- TxStopPoint (#605) ---
+
+    /// A V201 config with the given `TxStopPoint` set, pointed at `addr`.
+    fn tx_stop_point_v201_config(
+        addr: std::net::SocketAddr,
+        stop_points: Vec<TxStartStopPointEnumType>,
+    ) -> ChargePointConfig {
+        ChargePointConfig {
+            central_system_url: format!("ws://{addr}"),
+            tx_stop_points: stop_points,
+            ..ChargePointConfig::for_version(OcppVersion::V201)
+        }
+    }
+
+    #[tokio::test]
+    async fn tx_stop_points_default_to_empty() {
+        // Empty keeps the long-standing behavior: a transaction ends only through
+        // an explicit stop_transaction.
+        let config = ChargePointConfig::for_version(OcppVersion::V201);
+        assert!(config.tx_stop_points.is_empty());
+        let cp = ChargePoint::new(config).unwrap();
+        assert!(cp.tx_stop_points().await.is_empty());
+        assert!(!cp.tx_stops_on(TxStartStopPointEnumType::EVConnected).await);
+        assert!(!cp.tx_stops_on(TxStartStopPointEnumType::Authorized).await);
+    }
+
+    #[test]
+    fn tx_stop_points_missing_from_a_persisted_config_deserializes_to_empty() {
+        let mut value = serde_json::to_value(ChargePointConfig::default()).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("tx_stop_points")
+            .expect("the field is serialized");
+        let config: ChargePointConfig = serde_json::from_value(value).unwrap();
+        assert!(config.tx_stop_points.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unplug_cable_ends_transaction_under_ev_connected_stop_point() {
+        let (addr, mut rx) = spawn_mock_csms_capturing(transaction_event_routes()).await;
+        let cp = ChargePoint::new(tx_stop_point_v201_config(
+            addr,
+            vec![TxStartStopPointEnumType::EVConnected],
+        ))
+        .unwrap();
+        cp.connect().await.unwrap();
+        let transaction_id =
+            insert_live_v201_session_in_state(&cp, 1, ChargingStateEnumType::Charging).await;
+
+        assert_eq!(
+            cp.unplug_cable(1).await.unwrap(),
+            TxStopPointOutcome::Ended { transaction_id }
+        );
+
+        let payload = recv_transaction_event(&mut rx).await;
+        assert_eq!(payload["eventType"], "Ended");
+        assert_eq!(payload["triggerReason"], "EVDeparted");
+        assert_eq!(payload["seqNo"], 1);
+        assert_eq!(payload["transactionInfo"]["chargingState"], "Idle");
+        assert_eq!(
+            payload["transactionInfo"]["stoppedReason"],
+            "EVDisconnected"
+        );
+        assert_eq!(
+            payload["meterValue"][0]["sampledValue"][0]["context"],
+            "Transaction.End"
+        );
+
+        // The normal close ran: session and mapping gone, connector free.
+        assert!(cp.v201_sessions.read().await.is_empty());
+        assert!(cp.active_transactions.read().await.is_empty());
+        let connectors = cp.get_connectors().await;
+        let connector = connectors
+            .get(&ConnectorId::new(1).unwrap())
+            .expect("connector 1");
+        assert_eq!(connector.status().await, ChargePointStatus::Available);
+    }
+
+    #[tokio::test]
+    async fn concurrent_stops_close_a_transaction_once() {
+        // A TxStopPoint close racing a driver stop (or UnlockConnector, Reset):
+        // the first claims the transaction, the second gets NotFound, and the
+        // CSMS sees one Ended.
+        let (addr, mut rx) = spawn_mock_csms_capturing(transaction_event_routes()).await;
+        let cp = ChargePoint::new(tx_stop_point_v201_config(
+            addr,
+            vec![TxStartStopPointEnumType::EVConnected],
+        ))
+        .unwrap();
+        cp.connect().await.unwrap();
+        let transaction_id =
+            insert_live_v201_session_in_state(&cp, 1, ChargingStateEnumType::Charging).await;
+
+        let (unplugged, stopped) = tokio::join!(
+            cp.unplug_cable(1),
+            cp.stop_transaction(transaction_id, 0, Reason::Local),
+        );
+        assert_eq!(
+            unplugged.unwrap(),
+            TxStopPointOutcome::Ended { transaction_id }
+        );
+        assert!(matches!(stopped, Err(OcppError::NotFound { .. })));
+
+        assert_eq!(recv_transaction_event(&mut rx).await["eventType"], "Ended");
+        assert!(!saw_transaction_event(&mut rx).await, "exactly one Ended");
+        assert!(cp.active_transactions.read().await.is_empty());
+        assert!(cp.closing_transactions.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_ended_keeps_the_transaction_for_a_retry() {
+        let (addr, _rx) = spawn_mock_csms_capturing(transaction_event_routes()).await;
+        let cp = ChargePoint::new(tx_stop_point_v201_config(
+            addr,
+            vec![TxStartStopPointEnumType::EVConnected],
+        ))
+        .unwrap();
+        cp.connect().await.unwrap();
+        let transaction_id =
+            insert_live_v201_session_in_state(&cp, 1, ChargingStateEnumType::Charging).await;
+        // The CSMS link is gone, so the Ended CALL fails.
+        cp.disconnect().await.unwrap();
+
+        assert!(cp.unplug_cable(1).await.is_err());
+
+        // Still open: session back with its seqNo unspent, mapping kept, claim
+        // released, so a later stop sends the same Ended.
+        let sessions = cp.v201_sessions.read().await;
+        let session = sessions.get(&transaction_id).expect("session restored");
+        assert_eq!(session.next_seq_no.load(Ordering::SeqCst), 1);
+        drop(sessions);
+        assert!(cp
+            .active_transactions
+            .read()
+            .await
+            .contains_key(&transaction_id));
+        assert!(cp.closing_transactions.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn unplug_cable_without_ev_connected_stop_point_keeps_the_transaction() {
+        let (addr, mut rx) = spawn_mock_csms_capturing(transaction_event_routes()).await;
+        let cp = ChargePoint::new(tx_stop_point_v201_config(
+            addr,
+            vec![TxStartStopPointEnumType::Authorized],
+        ))
+        .unwrap();
+        cp.connect().await.unwrap();
+        let transaction_id =
+            insert_live_v201_session_in_state(&cp, 1, ChargingStateEnumType::Charging).await;
+
+        assert_eq!(
+            cp.unplug_cable(1).await.unwrap(),
+            TxStopPointOutcome::NotAStopPoint
+        );
+        assert!(!saw_transaction_event(&mut rx).await);
+        assert!(cp.v201_sessions.read().await.contains_key(&transaction_id));
+    }
+
+    #[tokio::test]
+    async fn unplug_cable_with_no_transaction_is_inert() {
+        let cp = ChargePoint::new(ChargePointConfig {
+            tx_stop_points: vec![TxStartStopPointEnumType::EVConnected],
+            ..ChargePointConfig::for_version(OcppVersion::V201)
+        })
+        .unwrap();
+        for evse_id in [1, 0, -1, 99] {
+            assert_eq!(
+                cp.unplug_cable(evse_id).await.unwrap(),
+                TxStopPointOutcome::NoTransaction
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unplug_cable_is_v201_only() {
+        let cp = ChargePoint::new(ChargePointConfig::default()).unwrap();
+        assert!(matches!(
+            cp.unplug_cable(1).await,
+            Err(OcppError::NotSupported { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn plug_to_unplug_lifecycle_under_ev_connected_start_and_stop_points() {
+        // TxStartPoint = TxStopPoint = [EVConnected]: the cable alone brackets the
+        // transaction — Started at seqNo 0 on plug, Ended at seqNo 1 on unplug.
+        let (addr, mut rx) = spawn_mock_csms_capturing(transaction_event_routes()).await;
+        let cp = ChargePoint::new(ChargePointConfig {
+            central_system_url: format!("ws://{addr}"),
+            tx_start_points: vec![TxStartStopPointEnumType::EVConnected],
+            tx_stop_points: vec![TxStartStopPointEnumType::EVConnected],
+            ..ChargePointConfig::for_version(OcppVersion::V201)
+        })
+        .unwrap();
+        cp.connect().await.unwrap();
+
+        let transaction_id = match cp.plug_in_cable(1).await.unwrap() {
+            ChargingStateChangeOutcome::Opened { transaction_id, .. } => transaction_id,
+            other => panic!("expected the plug to open a transaction, got {other:?}"),
+        };
+        let started = recv_transaction_event(&mut rx).await;
+        assert_eq!(started["eventType"], "Started");
+        assert_eq!(started["seqNo"], 0);
+
+        assert_eq!(
+            cp.unplug_cable(1).await.unwrap(),
+            TxStopPointOutcome::Ended { transaction_id }
+        );
+        let ended = recv_transaction_event(&mut rx).await;
+        assert_eq!(ended["eventType"], "Ended");
+        assert_eq!(ended["seqNo"], 1);
+        assert_eq!(
+            ended["transactionInfo"]["transactionId"],
+            transaction_id.to_string()
+        );
+        assert!(cp.active_transactions.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn deauthorize_ends_transaction_under_authorized_stop_point() {
+        let (addr, mut rx) = spawn_mock_csms_capturing(transaction_event_routes()).await;
+        let cp = ChargePoint::new(tx_stop_point_v201_config(
+            addr,
+            vec![TxStartStopPointEnumType::Authorized],
+        ))
+        .unwrap();
+        cp.connect().await.unwrap();
+        insert_live_v201_session_in_state(&cp, 1, ChargingStateEnumType::Charging).await;
+
+        assert_eq!(cp.deauthorize("RFID-CAFE").await, 1);
+
+        let payload = recv_transaction_event(&mut rx).await;
+        assert_eq!(payload["eventType"], "Ended");
+        assert_eq!(payload["triggerReason"], "Deauthorized");
+        assert_eq!(payload["transactionInfo"]["stoppedReason"], "DeAuthorized");
+        assert_eq!(payload["idToken"]["idToken"], "RFID-CAFE");
+        assert!(cp.v201_sessions.read().await.is_empty());
+        assert!(cp.active_transactions.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn deauthorize_without_authorized_stop_point_keeps_the_transaction() {
+        // The long-standing behavior: deauthorizing only clears the flag (so an
+        // UnlockConnector may then release the cable); the transaction goes on.
+        let (addr, mut rx) = spawn_mock_csms_capturing(transaction_event_routes()).await;
+        let cp = ChargePoint::new(tx_stop_point_v201_config(
+            addr,
+            vec![TxStartStopPointEnumType::EVConnected],
+        ))
+        .unwrap();
+        cp.connect().await.unwrap();
+        let transaction_id =
+            insert_live_v201_session_in_state(&cp, 1, ChargingStateEnumType::Charging).await;
+
+        assert_eq!(cp.deauthorize("RFID-CAFE").await, 1);
+        assert!(!saw_transaction_event(&mut rx).await);
+        let sessions = cp.v201_sessions.read().await;
+        let session = sessions.get(&transaction_id).expect("still open");
+        assert!(!session.authorized.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn deauthorize_does_not_end_a_session_that_was_never_authorized() {
+        // A plug-opened session awaiting its token was never authorized, so the
+        // Authorized condition never held and cannot end it.
+        let (addr, mut rx) = spawn_mock_csms_capturing(transaction_event_routes()).await;
+        let cp = ChargePoint::new(ChargePointConfig {
+            central_system_url: format!("ws://{addr}"),
+            tx_start_points: vec![TxStartStopPointEnumType::EVConnected],
+            tx_stop_points: vec![TxStartStopPointEnumType::Authorized],
+            ..ChargePointConfig::for_version(OcppVersion::V201)
+        })
+        .unwrap();
+        cp.connect().await.unwrap();
+        let transaction_id = match cp.plug_in_cable(1).await.unwrap() {
+            ChargingStateChangeOutcome::Opened { transaction_id, .. } => transaction_id,
+            other => panic!("expected Opened, got {other:?}"),
+        };
+        let started = recv_transaction_event(&mut rx).await;
+        assert_eq!(started["eventType"], "Started");
+
+        // The plug-opened session carries an empty idTag until authorization.
+        assert_eq!(cp.deauthorize("").await, 1);
+        assert!(!saw_transaction_event(&mut rx).await);
+        assert!(cp.v201_sessions.read().await.contains_key(&transaction_id));
+    }
+
+    // --- TxStopPoint EnergyTransfer / PowerPathClosed, and the
+    //     ParkingBayOccupancy start and stop point ---
+    //
+    // `EnergyTransfer` and `PowerPathClosed` are conditions on the charging state
+    // (power path closed in Charging / SuspendedEV, energy flowing in Charging), so
+    // a state change that stops one ends the transaction through the claimed
+    // `stop_transaction` path: `Ended`, `ChargingStateChanged`, `StoppedByEV` when
+    // the new state is `SuspendedEV` and `Local` otherwise. Without the stop point
+    // the same hooks are plain `Updated` state changes. `ParkingBayOccupancy` opens
+    // on `ev_detected` and ends on `ev_departed`.
+
+    /// A V201 config with the given start and stop point sets, pointed at `addr`.
+    fn tx_points_v201_config(
+        addr: std::net::SocketAddr,
+        start: Vec<TxStartStopPointEnumType>,
+        stop: Vec<TxStartStopPointEnumType>,
+    ) -> ChargePointConfig {
+        ChargePointConfig {
+            central_system_url: format!("ws://{addr}"),
+            tx_start_points: start,
+            tx_stop_points: stop,
+            ..ChargePointConfig::for_version(OcppVersion::V201)
+        }
+    }
+
+    /// A connected V201 CP with the given stop points (start points left at the
+    /// default) and a live session on EVSE 1 seeded in `initial_state`; returns it
+    /// with its capturing channel and the transaction id.
+    async fn cp_with_live_session(
+        stop: Vec<TxStartStopPointEnumType>,
+        initial_state: ChargingStateEnumType,
+    ) -> (
+        ChargePoint,
+        tokio::sync::mpsc::UnboundedReceiver<(String, serde_json::Value)>,
+        i32,
+    ) {
+        let (addr, rx) = spawn_mock_csms_capturing(transaction_event_routes()).await;
+        let cp = ChargePoint::new(tx_points_v201_config(
+            addr,
+            vec![TxStartStopPointEnumType::Authorized],
+            stop,
+        ))
+        .unwrap();
+        cp.connect().await.unwrap();
+        let transaction_id = insert_live_v201_session_in_state(&cp, 1, initial_state).await;
+        (cp, rx, transaction_id)
+    }
+
+    /// Assert the transaction on EVSE 1 is fully closed: no session, no mapping,
+    /// no claim left, connector back to `Available`.
+    async fn assert_transaction_closed(cp: &ChargePoint) {
+        assert!(cp.v201_sessions.read().await.is_empty());
+        assert!(cp.active_transactions.read().await.is_empty());
+        assert!(cp.closing_transactions.lock().unwrap().is_empty());
+        let connector = cp
+            .get_connector(ConnectorId::new(1).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(connector.status().await, ChargePointStatus::Available);
+    }
+
+    /// Assert `payload` is the `Ended` a charging-state stop point sends.
+    fn assert_state_stop_ended(payload: &serde_json::Value, stopped_reason: &str, seq_no: i32) {
+        assert_eq!(payload["eventType"], "Ended");
+        assert_eq!(payload["triggerReason"], "ChargingStateChanged");
+        assert_eq!(payload["seqNo"], seq_no);
+        assert_eq!(payload["transactionInfo"]["chargingState"], "Idle");
+        assert_eq!(payload["transactionInfo"]["stoppedReason"], stopped_reason);
+        assert_eq!(
+            payload["meterValue"][0]["sampledValue"][0]["context"],
+            "Transaction.End"
+        );
+    }
+
+    #[tokio::test]
+    async fn tx_stop_point_energy_transfer_ends_the_transaction_stopped_by_ev() {
+        let (cp, mut rx, transaction_id) = cp_with_live_session(
+            vec![TxStartStopPointEnumType::EnergyTransfer],
+            ChargingStateEnumType::Charging,
+        )
+        .await;
+        // The connector's latest reading is the Transaction.End value.
+        cp.get_connector(ConnectorId::new(1).unwrap())
+            .await
+            .unwrap()
+            .update_meter_reading(crate::connector::MeterReading::new(4321.0, 0.0, 230.0, 0.0))
+            .await
+            .unwrap();
+
+        // The EV stops drawing: Charging -> SuspendedEV leaves Charging.
+        assert_eq!(
+            cp.energy_transfer_stopped(1, true).await.unwrap(),
+            ChargingStateChangeOutcome::Ended { transaction_id }
+        );
+
+        let payload = recv_transaction_event(&mut rx).await;
+        assert_state_stop_ended(&payload, "StoppedByEV", 1);
+        assert_eq!(payload["meterValue"][0]["sampledValue"][0]["value"], 4321.0);
+        assert_eq!(payload["idToken"]["idToken"], "RFID-CAFE");
+        // One Ended, no Updated for the change that ended it.
+        assert!(!saw_transaction_event(&mut rx).await);
+        assert_transaction_closed(&cp).await;
+    }
+
+    #[tokio::test]
+    async fn tx_stop_point_energy_transfer_ends_the_transaction_local_when_the_evse_suspends() {
+        let (cp, mut rx, transaction_id) = cp_with_live_session(
+            vec![TxStartStopPointEnumType::EnergyTransfer],
+            ChargingStateEnumType::Charging,
+        )
+        .await;
+
+        assert_eq!(
+            cp.energy_transfer_stopped(1, false).await.unwrap(),
+            ChargingStateChangeOutcome::Ended { transaction_id }
+        );
+
+        assert_state_stop_ended(&recv_transaction_event(&mut rx).await, "Local", 1);
+        assert_transaction_closed(&cp).await;
+    }
+
+    #[tokio::test]
+    async fn tx_stop_point_energy_transfer_ends_through_transition_charging_state() {
+        // The generic hook shares the core: Charging -> SuspendedEVSE ends it too.
+        let (cp, mut rx, transaction_id) = cp_with_live_session(
+            vec![TxStartStopPointEnumType::EnergyTransfer],
+            ChargingStateEnumType::Charging,
+        )
+        .await;
+
+        assert_eq!(
+            cp.transition_charging_state(1, ChargingStateEnumType::SuspendedEVSE)
+                .await
+                .unwrap(),
+            ChargingStateChangeOutcome::Ended { transaction_id }
+        );
+
+        assert_state_stop_ended(&recv_transaction_event(&mut rx).await, "Local", 1);
+        assert_transaction_closed(&cp).await;
+    }
+
+    #[tokio::test]
+    async fn tx_stop_point_energy_transfer_ends_when_the_power_path_opens() {
+        let (cp, mut rx, transaction_id) = cp_with_live_session(
+            vec![TxStartStopPointEnumType::EnergyTransfer],
+            ChargingStateEnumType::Charging,
+        )
+        .await;
+
+        assert_eq!(
+            cp.power_path_opened(1).await.unwrap(),
+            ChargingStateChangeOutcome::Ended { transaction_id }
+        );
+
+        assert_state_stop_ended(&recv_transaction_event(&mut rx).await, "Local", 1);
+        assert_transaction_closed(&cp).await;
+    }
+
+    #[tokio::test]
+    async fn tx_stop_point_energy_transfer_ignores_a_move_that_keeps_energy_off() {
+        // SuspendedEV -> SuspendedEVSE does not leave Charging (energy was already
+        // off), so it is a plain Updated and the transaction goes on.
+        let (cp, mut rx, transaction_id) = cp_with_live_session(
+            vec![TxStartStopPointEnumType::EnergyTransfer],
+            ChargingStateEnumType::SuspendedEV,
+        )
+        .await;
+
+        assert_eq!(
+            cp.energy_transfer_stopped(1, false).await.unwrap(),
+            ChargingStateChangeOutcome::Emitted { seq_no: 1 }
+        );
+
+        let payload = recv_transaction_event(&mut rx).await;
+        assert_eq!(payload["eventType"], "Updated");
+        assert_eq!(payload["transactionInfo"]["chargingState"], "SuspendedEVSE");
+        assert!(cp.v201_sessions.read().await.contains_key(&transaction_id));
+    }
+
+    #[tokio::test]
+    async fn tx_stop_point_power_path_closed_ends_when_the_power_path_opens() {
+        let (cp, mut rx, transaction_id) = cp_with_live_session(
+            vec![TxStartStopPointEnumType::PowerPathClosed],
+            ChargingStateEnumType::Charging,
+        )
+        .await;
+
+        assert_eq!(
+            cp.power_path_opened(1).await.unwrap(),
+            ChargingStateChangeOutcome::Ended { transaction_id }
+        );
+
+        assert_state_stop_ended(&recv_transaction_event(&mut rx).await, "Local", 1);
+        assert_transaction_closed(&cp).await;
+    }
+
+    #[tokio::test]
+    async fn tx_stop_point_power_path_closed_ends_a_suspended_ev_session_when_the_evse_suspends() {
+        // SuspendedEV still has the power path closed; the EVSE suspending delivery
+        // opens it.
+        let (cp, mut rx, transaction_id) = cp_with_live_session(
+            vec![TxStartStopPointEnumType::PowerPathClosed],
+            ChargingStateEnumType::SuspendedEV,
+        )
+        .await;
+
+        assert_eq!(
+            cp.energy_transfer_stopped(1, false).await.unwrap(),
+            ChargingStateChangeOutcome::Ended { transaction_id }
+        );
+
+        assert_state_stop_ended(&recv_transaction_event(&mut rx).await, "Local", 1);
+        assert_transaction_closed(&cp).await;
+    }
+
+    #[tokio::test]
+    async fn tx_stop_point_power_path_closed_ignores_the_ev_pausing_draw() {
+        // Charging -> SuspendedEV keeps the power path closed: a plain Updated, and
+        // the transaction ends only when the path then opens.
+        let (cp, mut rx, transaction_id) = cp_with_live_session(
+            vec![TxStartStopPointEnumType::PowerPathClosed],
+            ChargingStateEnumType::Charging,
+        )
+        .await;
+
+        assert_eq!(
+            cp.energy_transfer_stopped(1, true).await.unwrap(),
+            ChargingStateChangeOutcome::Emitted { seq_no: 1 }
+        );
+        let updated = recv_transaction_event(&mut rx).await;
+        assert_eq!(updated["eventType"], "Updated");
+        assert_eq!(updated["triggerReason"], "ChargingStateChanged");
+        assert_eq!(updated["transactionInfo"]["chargingState"], "SuspendedEV");
+        assert!(cp.v201_sessions.read().await.contains_key(&transaction_id));
+
+        assert_eq!(
+            cp.power_path_opened(1).await.unwrap(),
+            ChargingStateChangeOutcome::Ended { transaction_id }
+        );
+        assert_state_stop_ended(&recv_transaction_event(&mut rx).await, "Local", 2);
+        assert_transaction_closed(&cp).await;
+    }
+
+    #[tokio::test]
+    async fn tx_stop_point_power_path_closed_ignores_a_session_that_never_closed_the_path() {
+        // A session still at EVConnected never had the power path closed, so
+        // moving between open states is not "the path opening".
+        let (cp, mut rx, transaction_id) = cp_with_live_session(
+            vec![TxStartStopPointEnumType::PowerPathClosed],
+            ChargingStateEnumType::EVConnected,
+        )
+        .await;
+
+        assert_eq!(
+            cp.transition_charging_state(1, ChargingStateEnumType::SuspendedEVSE)
+                .await
+                .unwrap(),
+            ChargingStateChangeOutcome::Emitted { seq_no: 1 }
+        );
+        assert_eq!(
+            recv_transaction_event(&mut rx).await["eventType"],
+            "Updated"
+        );
+        assert!(cp.v201_sessions.read().await.contains_key(&transaction_id));
+    }
+
+    #[tokio::test]
+    async fn tx_stop_point_both_state_points_still_say_stopped_by_ev_for_the_ev_pause() {
+        let (cp, mut rx, transaction_id) = cp_with_live_session(
+            vec![
+                TxStartStopPointEnumType::EnergyTransfer,
+                TxStartStopPointEnumType::PowerPathClosed,
+            ],
+            ChargingStateEnumType::Charging,
+        )
+        .await;
+
+        assert_eq!(
+            cp.energy_transfer_stopped(1, true).await.unwrap(),
+            ChargingStateChangeOutcome::Ended { transaction_id }
+        );
+        assert_state_stop_ended(&recv_transaction_event(&mut rx).await, "StoppedByEV", 1);
+    }
+
+    #[tokio::test]
+    async fn plug_in_cable_on_a_charging_session_ends_it_under_power_path_closed() {
+        // `plug_in_cable` shares the core: moving a Charging session to EVConnected
+        // opens the power path.
+        let (cp, mut rx, transaction_id) = cp_with_live_session(
+            vec![TxStartStopPointEnumType::PowerPathClosed],
+            ChargingStateEnumType::Charging,
+        )
+        .await;
+
+        assert_eq!(
+            cp.plug_in_cable(1).await.unwrap(),
+            ChargingStateChangeOutcome::Ended { transaction_id }
+        );
+        assert_state_stop_ended(&recv_transaction_event(&mut rx).await, "Local", 1);
+    }
+
+    #[tokio::test]
+    async fn state_change_hooks_are_plain_updates_without_a_state_stop_point() {
+        // Stop points that are not conditions on the charging state do not act on
+        // these hooks: each real change is one Updated and the transaction stays.
+        let (cp, mut rx, transaction_id) = cp_with_live_session(
+            vec![
+                TxStartStopPointEnumType::EVConnected,
+                TxStartStopPointEnumType::Authorized,
+            ],
+            ChargingStateEnumType::Charging,
+        )
+        .await;
+
+        assert_eq!(
+            cp.energy_transfer_stopped(1, true).await.unwrap(),
+            ChargingStateChangeOutcome::Emitted { seq_no: 1 }
+        );
+        let first = recv_transaction_event(&mut rx).await;
+        assert_eq!(first["eventType"], "Updated");
+        assert_eq!(first["triggerReason"], "ChargingStateChanged");
+        assert_eq!(first["transactionInfo"]["chargingState"], "SuspendedEV");
+
+        assert_eq!(
+            cp.power_path_opened(1).await.unwrap(),
+            ChargingStateChangeOutcome::Emitted { seq_no: 2 }
+        );
+        let second = recv_transaction_event(&mut rx).await;
+        assert_eq!(second["eventType"], "Updated");
+        assert_eq!(second["seqNo"], 2);
+        assert_eq!(second["transactionInfo"]["chargingState"], "EVConnected");
+
+        // Entering the state already held is a silent no-op.
+        assert_eq!(
+            cp.power_path_opened(1).await.unwrap(),
+            ChargingStateChangeOutcome::Redundant
+        );
+        assert!(!saw_transaction_event(&mut rx).await);
+        assert!(cp.v201_sessions.read().await.contains_key(&transaction_id));
+    }
+
+    #[tokio::test]
+    async fn state_change_hooks_are_inert_without_a_transaction() {
+        let (addr, mut rx) = spawn_mock_csms_capturing(transaction_event_routes()).await;
+        let cp = ChargePoint::new(tx_points_v201_config(
+            addr,
+            vec![TxStartStopPointEnumType::Authorized],
+            vec![
+                TxStartStopPointEnumType::EnergyTransfer,
+                TxStartStopPointEnumType::PowerPathClosed,
+            ],
+        ))
+        .unwrap();
+        cp.connect().await.unwrap();
+
+        for evse_id in [1, 0, -1, 99] {
+            assert_eq!(
+                cp.energy_transfer_stopped(evse_id, true).await.unwrap(),
+                ChargingStateChangeOutcome::NoTransaction
+            );
+            assert_eq!(
+                cp.power_path_opened(evse_id).await.unwrap(),
+                ChargingStateChangeOutcome::NoTransaction
+            );
+        }
+        assert!(!saw_transaction_event(&mut rx).await);
+    }
+
+    #[tokio::test]
+    async fn state_change_hooks_are_v201_only() {
+        let cp = ChargePoint::new(ChargePointConfig::default()).unwrap();
+        assert!(matches!(
+            cp.energy_transfer_stopped(1, true).await,
+            Err(OcppError::NotSupported { .. })
+        ));
+        assert!(matches!(
+            cp.power_path_opened(1).await,
+            Err(OcppError::NotSupported { .. })
+        ));
+        assert!(matches!(
+            cp.ev_detected(1).await,
+            Err(OcppError::NotSupported { .. })
+        ));
+        assert!(matches!(
+            cp.ev_departed(1).await,
+            Err(OcppError::NotSupported { .. })
+        ));
+        assert!(matches!(
+            cp.authorize_v201(v201_transaction::id_token_of("TAG001"))
+                .await,
+            Err(OcppError::NotSupported { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_failed_state_stop_keeps_the_transaction_in_its_old_state() {
+        let (cp, _rx, transaction_id) = cp_with_live_session(
+            vec![TxStartStopPointEnumType::EnergyTransfer],
+            ChargingStateEnumType::Charging,
+        )
+        .await;
+        // The CSMS link is gone, so the Ended CALL fails.
+        cp.disconnect().await.unwrap();
+
+        assert!(cp.energy_transfer_stopped(1, true).await.is_err());
+
+        // Still open and still Charging, seqNo unspent, claim released: a retry
+        // sees the same edge and sends the same Ended.
+        let sessions = cp.v201_sessions.read().await;
+        let session = sessions.get(&transaction_id).expect("session restored");
+        assert_eq!(session.next_seq_no.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *session.charging_state.lock().await,
+            ChargingStateEnumType::Charging
+        );
+        drop(sessions);
+        assert!(cp
+            .active_transactions
+            .read()
+            .await
+            .contains_key(&transaction_id));
+        assert!(cp.closing_transactions.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_state_stop_racing_a_driver_stop_closes_the_transaction_once() {
+        let (cp, mut rx, transaction_id) = cp_with_live_session(
+            vec![TxStartStopPointEnumType::EnergyTransfer],
+            ChargingStateEnumType::Charging,
+        )
+        .await;
+
+        let (state_stop, driver_stop) = tokio::join!(
+            cp.energy_transfer_stopped(1, true),
+            cp.stop_transaction(transaction_id, 0, Reason::Local),
+        );
+        // Exactly one of the two closed it; the other found it claimed or gone.
+        assert_ne!(
+            matches!(state_stop, Ok(ChargingStateChangeOutcome::Ended { .. })),
+            driver_stop.is_ok(),
+            "state stop: {state_stop:?}, driver stop: {driver_stop:?}"
+        );
+
+        assert_eq!(recv_transaction_event(&mut rx).await["eventType"], "Ended");
+        assert!(!saw_transaction_event(&mut rx).await, "exactly one Ended");
+        assert_transaction_closed(&cp).await;
+    }
+
+    // --- ParkingBayOccupancy ---
+
+    /// A connected V201 CP whose start/stop points are given, with no session.
+    async fn cp_with_points(
+        start: Vec<TxStartStopPointEnumType>,
+        stop: Vec<TxStartStopPointEnumType>,
+    ) -> (
+        ChargePoint,
+        tokio::sync::mpsc::UnboundedReceiver<(String, serde_json::Value)>,
+    ) {
+        let (addr, rx) = spawn_mock_csms_capturing(transaction_event_routes()).await;
+        let cp = ChargePoint::new(tx_points_v201_config(addr, start, stop)).unwrap();
+        cp.connect().await.unwrap();
+        (cp, rx)
+    }
+
+    #[tokio::test]
+    async fn ev_detected_opens_a_transaction_under_a_parking_bay_start_point() {
+        let (cp, mut rx) = cp_with_points(
+            vec![
+                TxStartStopPointEnumType::ParkingBayOccupancy,
+                TxStartStopPointEnumType::Authorized,
+            ],
+            vec![],
+        )
+        .await;
+
+        let transaction_id = match cp.ev_detected(1).await.unwrap() {
+            ChargingStateChangeOutcome::Opened {
+                transaction_id,
+                seq_no,
+            } => {
+                assert_eq!(seq_no, 0, "the opening Started takes seqNo 0");
+                transaction_id
+            }
+            other => panic!("expected the detection to open a transaction, got {other:?}"),
+        };
+
+        let payload = recv_transaction_event(&mut rx).await;
+        assert_eq!(payload["eventType"], "Started");
+        assert_eq!(payload["triggerReason"], "EVDetected");
+        assert_eq!(payload["seqNo"], 0);
+        assert_eq!(payload["transactionInfo"]["chargingState"], "Idle");
+        assert_eq!(
+            payload["transactionInfo"]["transactionId"],
+            transaction_id.to_string()
+        );
+        assert_eq!(payload["evse"]["id"], 1);
+        // No one has authorized and no energy has flowed.
+        assert!(payload.get("idToken").is_none());
+        assert!(payload.get("meterValue").is_none());
+
+        // Recorded like a plug-opened session: Idle, unauthorized, plug-initiated
+        // so the authorization folds onto it.
+        let sessions = cp.v201_sessions.read().await;
+        let session = sessions.get(&transaction_id).expect("session recorded");
+        assert_eq!(
+            *session.charging_state.lock().await,
+            ChargingStateEnumType::Idle
+        );
+        assert!(!session.authorized.load(Ordering::SeqCst));
+        assert!(session.plug_initiated);
+        assert!(session.id_tag.is_empty());
+        assert_eq!(session.next_seq_no.load(Ordering::SeqCst), 1);
+        drop(sessions);
+        assert_eq!(
+            cp.active_transactions.read().await.get(&transaction_id),
+            Some(&ConnectorId::new(1).unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn ev_detected_is_inert_without_a_parking_bay_start_point() {
+        let (cp, mut rx) = cp_with_points(vec![TxStartStopPointEnumType::Authorized], vec![]).await;
+
+        assert_eq!(
+            cp.ev_detected(1).await.unwrap(),
+            ChargingStateChangeOutcome::NoTransaction
+        );
+        assert!(!saw_transaction_event(&mut rx).await);
+        assert!(cp.v201_sessions.read().await.is_empty());
+        assert!(cp.active_transactions.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn ev_detected_is_inert_for_an_evse_that_does_not_exist() {
+        let (cp, mut rx) =
+            cp_with_points(vec![TxStartStopPointEnumType::ParkingBayOccupancy], vec![]).await;
+
+        for evse_id in [0, -1, 99] {
+            assert_eq!(
+                cp.ev_detected(evse_id).await.unwrap(),
+                ChargingStateChangeOutcome::NoTransaction
+            );
+        }
+        assert!(!saw_transaction_event(&mut rx).await);
+        assert!(cp.v201_sessions.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn ev_detected_on_an_open_transaction_is_redundant() {
+        let (cp, mut rx) =
+            cp_with_points(vec![TxStartStopPointEnumType::ParkingBayOccupancy], vec![]).await;
+        insert_live_v201_session_in_state(&cp, 1, ChargingStateEnumType::Charging).await;
+
+        assert_eq!(
+            cp.ev_detected(1).await.unwrap(),
+            ChargingStateChangeOutcome::Redundant
+        );
+        assert!(!saw_transaction_event(&mut rx).await);
+    }
+
+    #[tokio::test]
+    async fn ev_departed_ends_the_transaction_under_a_parking_bay_stop_point() {
+        let (cp, mut rx, transaction_id) = cp_with_live_session(
+            vec![TxStartStopPointEnumType::ParkingBayOccupancy],
+            ChargingStateEnumType::Charging,
+        )
+        .await;
+
+        assert_eq!(
+            cp.ev_departed(1).await.unwrap(),
+            TxStopPointOutcome::Ended { transaction_id }
+        );
+
+        let payload = recv_transaction_event(&mut rx).await;
+        assert_eq!(payload["eventType"], "Ended");
+        assert_eq!(payload["triggerReason"], "EVDeparted");
+        assert_eq!(payload["seqNo"], 1);
+        assert_eq!(payload["transactionInfo"]["chargingState"], "Idle");
+        assert_eq!(
+            payload["transactionInfo"]["stoppedReason"],
+            "EVDisconnected"
+        );
+        assert_eq!(
+            payload["meterValue"][0]["sampledValue"][0]["context"],
+            "Transaction.End"
+        );
+        assert_transaction_closed(&cp).await;
+    }
+
+    #[tokio::test]
+    async fn ev_departed_without_a_parking_bay_stop_point_keeps_the_transaction() {
+        let (cp, mut rx, transaction_id) = cp_with_live_session(
+            vec![TxStartStopPointEnumType::EVConnected],
+            ChargingStateEnumType::Charging,
+        )
+        .await;
+
+        assert_eq!(
+            cp.ev_departed(1).await.unwrap(),
+            TxStopPointOutcome::NotAStopPoint
+        );
+        assert!(!saw_transaction_event(&mut rx).await);
+        assert!(cp.v201_sessions.read().await.contains_key(&transaction_id));
+    }
+
+    #[tokio::test]
+    async fn ev_departed_with_no_transaction_is_inert() {
+        let (cp, mut rx) = cp_with_points(
+            vec![TxStartStopPointEnumType::Authorized],
+            vec![TxStartStopPointEnumType::ParkingBayOccupancy],
+        )
+        .await;
+
+        for evse_id in [1, 0, -1, 99] {
+            assert_eq!(
+                cp.ev_departed(evse_id).await.unwrap(),
+                TxStopPointOutcome::NoTransaction
+            );
+        }
+        assert!(!saw_transaction_event(&mut rx).await);
+    }
+
+    #[tokio::test]
+    async fn parking_bay_lifecycle_detect_plug_authorize_charge_depart() {
+        // Start = Stop = ParkingBayOccupancy (plus Authorized to start), and the
+        // power path as a stop point too: the bay detection opens the Idle
+        // transaction, the plug moves it to EVConnected (the power path was never
+        // closed, so PowerPathClosed does not end it), authorization folds onto it
+        // (Idle/EVConnected -> Charging, no second Started), and the vehicle
+        // leaving the bay ends it.
+        let (cp, mut rx) = cp_with_points(
+            vec![
+                TxStartStopPointEnumType::ParkingBayOccupancy,
+                TxStartStopPointEnumType::Authorized,
+            ],
+            vec![
+                TxStartStopPointEnumType::ParkingBayOccupancy,
+                TxStartStopPointEnumType::PowerPathClosed,
+            ],
+        )
+        .await;
+        let connector_id = ConnectorId::new(1).unwrap();
+
+        let opened = match cp.ev_detected(1).await.unwrap() {
+            ChargingStateChangeOutcome::Opened { transaction_id, .. } => transaction_id,
+            other => panic!("expected Opened, got {other:?}"),
+        };
+        let started = recv_transaction_event(&mut rx).await;
+        assert_eq!(started["eventType"], "Started");
+        assert_eq!(started["transactionInfo"]["chargingState"], "Idle");
+
+        // Plug in: an interim Updated on the open transaction.
+        assert_eq!(
+            cp.plug_in_cable(1).await.unwrap(),
+            ChargingStateChangeOutcome::Emitted { seq_no: 1 }
+        );
+        let plugged = recv_transaction_event(&mut rx).await;
+        assert_eq!(plugged["eventType"], "Updated");
+        assert_eq!(plugged["triggerReason"], "CablePluggedIn");
+        assert_eq!(plugged["transactionInfo"]["chargingState"], "EVConnected");
+
+        // Authorization folds onto the same transaction.
+        assert_eq!(
+            cp.start_transaction(connector_id, "RFID-CAFE", 0)
+                .await
+                .unwrap(),
+            opened
+        );
+        let charging = recv_transaction_event(&mut rx).await;
+        assert_eq!(charging["eventType"], "Updated");
+        assert_eq!(charging["triggerReason"], "Authorized");
+        assert_eq!(charging["seqNo"], 2);
+        assert_eq!(charging["transactionInfo"]["chargingState"], "Charging");
+
+        // The vehicle leaves the bay.
+        assert_eq!(
+            cp.ev_departed(1).await.unwrap(),
+            TxStopPointOutcome::Ended {
+                transaction_id: opened
+            }
+        );
+        let ended = recv_transaction_event(&mut rx).await;
+        assert_eq!(ended["eventType"], "Ended");
+        assert_eq!(ended["triggerReason"], "EVDeparted");
+        assert_eq!(ended["seqNo"], 3);
+        assert_eq!(ended["idToken"]["idToken"], "RFID-CAFE");
+        assert!(cp.active_transactions.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_authorization_before_the_plug_waits_for_the_cable() {
+        // Park, badge, plug: the authorization of a detected vehicle with no
+        // cable keeps the session Idle and does not energise; the plug-in then
+        // reports EVConnected and starts charging. With PowerPathClosed as a
+        // stop point the plug must not read as the power path opening.
+        let (cp, mut rx) = cp_with_points(
+            vec![TxStartStopPointEnumType::ParkingBayOccupancy],
+            vec![TxStartStopPointEnumType::PowerPathClosed],
+        )
+        .await;
+        let connector_id = ConnectorId::new(1).unwrap();
+        let opened = match cp.ev_detected(1).await.unwrap() {
+            ChargingStateChangeOutcome::Opened { transaction_id, .. } => transaction_id,
+            other => panic!("expected Opened, got {other:?}"),
+        };
+        assert_eq!(recv_transaction_event(&mut rx).await["seqNo"], 0);
+
+        assert_eq!(
+            cp.start_transaction(connector_id, "RFID-CAFE", 0)
+                .await
+                .unwrap(),
+            opened,
+            "the authorization folds onto the detected transaction, minting no new id"
+        );
+        let authorized = recv_transaction_event(&mut rx).await;
+        assert_eq!(authorized["eventType"], "Updated");
+        assert_eq!(authorized["triggerReason"], "Authorized");
+        assert_eq!(authorized["seqNo"], 1);
+        assert_eq!(authorized["idToken"]["idToken"], "RFID-CAFE");
+        assert_eq!(authorized["transactionInfo"]["chargingState"], "Idle");
+        assert!(cp.v201_sessions.read().await[&opened]
+            .authorized
+            .load(Ordering::SeqCst));
+        assert_ne!(
+            cp.get_connector(connector_id).await.unwrap().status().await,
+            ChargePointStatus::Charging,
+            "no cable, no energy"
+        );
+
+        assert_eq!(
+            cp.plug_in_cable(1).await.unwrap(),
+            ChargingStateChangeOutcome::Emitted { seq_no: 2 }
+        );
+        let plugged = recv_transaction_event(&mut rx).await;
+        assert_eq!(plugged["eventType"], "Updated");
+        assert_eq!(plugged["triggerReason"], "CablePluggedIn");
+        assert_eq!(plugged["transactionInfo"]["chargingState"], "EVConnected");
+        let charging = recv_transaction_event(&mut rx).await;
+        assert_eq!(charging["eventType"], "Updated");
+        assert_eq!(charging["triggerReason"], "ChargingStateChanged");
+        assert_eq!(charging["seqNo"], 3);
+        assert_eq!(charging["transactionInfo"]["chargingState"], "Charging");
+        assert!(cp.active_transactions.read().await.contains_key(&opened));
+        assert_eq!(
+            cp.get_connector(connector_id).await.unwrap().status().await,
+            ChargePointStatus::Charging
+        );
+    }
+
+    #[tokio::test]
+    async fn a_vehicle_that_leaves_unauthorized_ends_without_an_id_token() {
+        let (cp, mut rx) = cp_with_points(
+            vec![TxStartStopPointEnumType::ParkingBayOccupancy],
+            vec![TxStartStopPointEnumType::ParkingBayOccupancy],
+        )
+        .await;
+        let opened = match cp.ev_detected(1).await.unwrap() {
+            ChargingStateChangeOutcome::Opened { transaction_id, .. } => transaction_id,
+            other => panic!("expected Opened, got {other:?}"),
+        };
+        recv_transaction_event(&mut rx).await;
+        assert_eq!(
+            cp.ev_departed(1).await.unwrap(),
+            TxStopPointOutcome::Ended {
+                transaction_id: opened
+            }
+        );
+        let ended = recv_transaction_event(&mut rx).await;
+        assert_eq!(ended["eventType"], "Ended");
+        assert!(ended.get("idToken").is_none(), "{ended}");
+    }
+
+    // --- DataSigned cannot be modelled ---
+
+    #[test]
+    fn new_refuses_data_signed_in_either_point_list() {
+        // The point lists are 2.0.1 settings: a 1.6J station ignores them.
+        let config = ChargePointConfig {
+            tx_start_points: vec![TxStartStopPointEnumType::DataSigned],
+            ..ChargePointConfig::for_version(OcppVersion::V16J)
+        };
+        assert!(ChargePoint::new(config).is_ok());
+        for version in [OcppVersion::V201] {
+            for (start, stop) in [
+                (vec![TxStartStopPointEnumType::DataSigned], vec![]),
+                (
+                    vec![
+                        TxStartStopPointEnumType::Authorized,
+                        TxStartStopPointEnumType::DataSigned,
+                    ],
+                    vec![],
+                ),
+                (
+                    vec![TxStartStopPointEnumType::Authorized],
+                    vec![TxStartStopPointEnumType::DataSigned],
+                ),
+            ] {
+                let config = ChargePointConfig {
+                    tx_start_points: start,
+                    tx_stop_points: stop,
+                    ..ChargePointConfig::for_version(version)
+                };
+                let error = ChargePoint::new(config)
+                    .err()
+                    .expect("a DataSigned point list is refused");
+                match error.downcast_ref::<ChargePointError>() {
+                    Some(ChargePointError::ConfigurationError(message)) => {
+                        assert!(message.contains("DataSigned"), "{message}");
+                    }
+                    other => panic!("expected a configuration error, got {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn new_accepts_every_other_start_and_stop_point() {
+        let all = vec![
+            TxStartStopPointEnumType::Authorized,
+            TxStartStopPointEnumType::EnergyTransfer,
+            TxStartStopPointEnumType::EVConnected,
+            TxStartStopPointEnumType::ParkingBayOccupancy,
+            TxStartStopPointEnumType::PowerPathClosed,
+        ];
+        assert!(ChargePoint::new(ChargePointConfig {
+            tx_start_points: all.clone(),
+            tx_stop_points: all,
+            ..ChargePointConfig::for_version(OcppVersion::V201)
+        })
+        .is_ok());
+    }
+
+    // --- TxCtrlr.TxStartPoint / TxCtrlr.TxStopPoint in the device model ---
+
+    /// Build a V201 `GetVariables` CALL reading one component-variable's `Actual`
+    /// attribute.
+    fn make_v201_get_variables(component: &str, variable: &str) -> CallMessage {
+        make_call(V201GetVariablesRequest {
+            get_variable_data: vec![ocpp_types::v201::GetVariableDataType {
+                component: ocpp_types::v201::ComponentType {
+                    name: component.to_string(),
+                    instance: None,
+                    evse: None,
+                    custom_data: None,
+                },
+                variable: ocpp_types::v201::VariableType {
+                    name: variable.to_string(),
+                    instance: None,
+                    custom_data: None,
+                },
+                attribute_type: None,
+                custom_data: None,
+            }],
+            custom_data: None,
+        })
+    }
+
+    /// `GetVariables` the `Actual` value of `TxCtrlr.<variable>` through the
+    /// dispatcher, as a CSMS would.
+    async fn get_tx_ctrlr(cp: &ChargePoint, variable: &str) -> Option<String> {
+        let reply = cp
+            .handle_message(Message::Call(make_v201_get_variables("TxCtrlr", variable)))
+            .await
+            .unwrap()
+            .unwrap();
+        match reply {
+            Message::CallResult(r) => {
+                let body: ocpp_messages::v201::GetVariablesResponse = r.payload_as().unwrap();
+                let result = &body.get_variable_result[0];
+                assert_eq!(
+                    result.attribute_status,
+                    ocpp_types::v201::GetVariableStatusEnumType::Accepted
+                );
+                result.attribute_value.clone()
+            }
+            other => panic!("expected CallResult, got: {other:?}"),
+        }
+    }
+
+    /// `SetVariables` `TxCtrlr.<variable>` through the dispatcher, as a CSMS
+    /// would, returning the per-variable status.
+    async fn set_tx_ctrlr(
+        cp: &ChargePoint,
+        variable: &str,
+        value: &str,
+    ) -> SetVariableStatusEnumType {
+        let reply = cp
+            .handle_message(Message::Call(make_v201_set_variables(
+                "TxCtrlr", variable, value,
+            )))
+            .await
+            .unwrap()
+            .unwrap();
+        match reply {
+            Message::CallResult(r) => {
+                let body: ocpp_messages::v201::SetVariablesResponse = r.payload_as().unwrap();
+                body.set_variable_result[0].attribute_status
+            }
+            other => panic!("expected CallResult, got: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn tx_ctrlr_variables_read_the_configured_points_through_get_variables() {
+        let cp = ChargePoint::new(ChargePointConfig {
+            tx_start_points: vec![
+                TxStartStopPointEnumType::EVConnected,
+                TxStartStopPointEnumType::Authorized,
+            ],
+            tx_stop_points: vec![
+                TxStartStopPointEnumType::PowerPathClosed,
+                TxStartStopPointEnumType::ParkingBayOccupancy,
+            ],
+            ..ChargePointConfig::for_version(OcppVersion::V201)
+        })
+        .unwrap();
+
+        assert_eq!(
+            get_tx_ctrlr(&cp, "TxStartPoint").await.as_deref(),
+            Some("EVConnected,Authorized")
+        );
+        assert_eq!(
+            get_tx_ctrlr(&cp, "TxStopPoint").await.as_deref(),
+            Some("PowerPathClosed,ParkingBayOccupancy")
+        );
+
+        // The defaults read back as the config defaults: start on authorization,
+        // no stop point.
+        let default_cp =
+            ChargePoint::new(ChargePointConfig::for_version(OcppVersion::V201)).unwrap();
+        assert_eq!(
+            get_tx_ctrlr(&default_cp, "TxStartPoint").await.as_deref(),
+            Some("Authorized")
+        );
+        assert_eq!(
+            get_tx_ctrlr(&default_cp, "TxStopPoint").await.as_deref(),
+            Some("")
+        );
+    }
+
+    #[tokio::test]
+    async fn set_variables_changes_the_stop_points_the_station_acts_on() {
+        // Default config: no stop point, so releasing the cable ends nothing.
+        let (cp, mut rx, transaction_id) =
+            cp_with_live_session(vec![], ChargingStateEnumType::Charging).await;
+        assert_eq!(
+            cp.unplug_cable(1).await.unwrap(),
+            TxStopPointOutcome::NotAStopPoint
+        );
+        assert!(!saw_transaction_event(&mut rx).await);
+
+        // A CSMS adds EVConnected; the same release now ends the transaction.
+        assert_eq!(
+            set_tx_ctrlr(&cp, "TxStopPoint", "EVConnected").await,
+            SetVariableStatusEnumType::Accepted
+        );
+        assert_eq!(
+            get_tx_ctrlr(&cp, "TxStopPoint").await.as_deref(),
+            Some("EVConnected")
+        );
+        assert_eq!(
+            cp.tx_stop_points().await,
+            vec![TxStartStopPointEnumType::EVConnected]
+        );
+        assert_eq!(
+            cp.unplug_cable(1).await.unwrap(),
+            TxStopPointOutcome::Ended { transaction_id }
+        );
+        assert_eq!(recv_transaction_event(&mut rx).await["eventType"], "Ended");
+    }
+
+    #[tokio::test]
+    async fn set_variables_changes_the_charging_state_stop_points_too() {
+        let (cp, mut rx, transaction_id) =
+            cp_with_live_session(vec![], ChargingStateEnumType::Charging).await;
+
+        // No stop point yet: a plain Updated.
+        assert_eq!(
+            cp.energy_transfer_stopped(1, false).await.unwrap(),
+            ChargingStateChangeOutcome::Emitted { seq_no: 1 }
+        );
+        assert_eq!(
+            recv_transaction_event(&mut rx).await["eventType"],
+            "Updated"
+        );
+        // Back to Charging, then the CSMS makes energy transfer a stop point.
+        assert_eq!(
+            cp.transition_charging_state(1, ChargingStateEnumType::Charging)
+                .await
+                .unwrap(),
+            ChargingStateChangeOutcome::Emitted { seq_no: 2 }
+        );
+        assert_eq!(
+            recv_transaction_event(&mut rx).await["eventType"],
+            "Updated"
+        );
+        assert_eq!(
+            set_tx_ctrlr(&cp, "TxStopPoint", "EnergyTransfer").await,
+            SetVariableStatusEnumType::Accepted
+        );
+
+        assert_eq!(
+            cp.energy_transfer_stopped(1, true).await.unwrap(),
+            ChargingStateChangeOutcome::Ended { transaction_id }
+        );
+        assert_state_stop_ended(&recv_transaction_event(&mut rx).await, "StoppedByEV", 3);
+    }
+
+    #[tokio::test]
+    async fn set_variables_changes_the_start_points_the_station_acts_on() {
+        let (cp, mut rx) = cp_with_points(vec![TxStartStopPointEnumType::Authorized], vec![]).await;
+        assert_eq!(
+            cp.ev_detected(1).await.unwrap(),
+            ChargingStateChangeOutcome::NoTransaction
+        );
+        assert!(!saw_transaction_event(&mut rx).await);
+
+        assert_eq!(
+            set_tx_ctrlr(&cp, "TxStartPoint", "ParkingBayOccupancy, Authorized").await,
+            SetVariableStatusEnumType::Accepted
+        );
+        // The stored value is the normalized list.
+        assert_eq!(
+            get_tx_ctrlr(&cp, "TxStartPoint").await.as_deref(),
+            Some("ParkingBayOccupancy,Authorized")
+        );
+
+        assert!(matches!(
+            cp.ev_detected(1).await.unwrap(),
+            ChargingStateChangeOutcome::Opened { .. }
+        ));
+        assert_eq!(
+            recv_transaction_event(&mut rx).await["triggerReason"],
+            "EVDetected"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_variables_rejects_data_signed_and_unknown_points_and_keeps_the_value() {
+        let (cp, _rx, _transaction_id) = cp_with_live_session(
+            vec![TxStartStopPointEnumType::EVConnected],
+            ChargingStateEnumType::Charging,
+        )
+        .await;
+
+        for bad in [
+            "DataSigned",
+            "EVConnected,DataSigned",
+            "Bogus",
+            "Authorized,,EVConnected",
+            "authorized",
+        ] {
+            assert_eq!(
+                set_tx_ctrlr(&cp, "TxStopPoint", bad).await,
+                SetVariableStatusEnumType::Rejected,
+                "{bad:?}"
+            );
+            assert_eq!(
+                set_tx_ctrlr(&cp, "TxStartPoint", bad).await,
+                SetVariableStatusEnumType::Rejected,
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            get_tx_ctrlr(&cp, "TxStopPoint").await.as_deref(),
+            Some("EVConnected")
+        );
+        assert_eq!(
+            get_tx_ctrlr(&cp, "TxStartPoint").await.as_deref(),
+            Some("Authorized")
+        );
+        assert_eq!(
+            cp.tx_stop_points().await,
+            vec![TxStartStopPointEnumType::EVConnected]
+        );
+    }
+
+    #[tokio::test]
+    async fn tx_ctrlr_variables_are_in_the_reports() {
+        let cp = ChargePoint::new(ChargePointConfig::for_version(OcppVersion::V201)).unwrap();
+        let model = cp.v201_device_model.read().await;
+        for base in [
+            ocpp_types::v201::ReportBaseEnumType::FullInventory,
+            ocpp_types::v201::ReportBaseEnumType::ConfigurationInventory,
+        ] {
+            let report = model.report(base);
+            for variable in ["TxStartPoint", "TxStopPoint"] {
+                let entry = report
+                    .iter()
+                    .find(|d| d.component.name == "TxCtrlr" && d.variable.name == variable)
+                    .unwrap_or_else(|| panic!("{variable} missing from {base:?}"));
+                assert_eq!(
+                    entry.variable_attribute[0].mutability,
+                    Some(ocpp_types::v201::MutabilityEnumType::ReadWrite)
+                );
+            }
+        }
+    }
+
+    // --- Authorize on a 2.0.1 station ---
+
+    fn authorize_v201_routes(
+        id_token_info: serde_json::Value,
+    ) -> std::collections::HashMap<String, serde_json::Value> {
+        let mut routes = std::collections::HashMap::new();
+        routes.insert(
+            "BootNotification".to_string(),
+            boot_response("Accepted", 3600),
+        );
+        routes.insert(
+            "Authorize".to_string(),
+            serde_json::json!({ "idTokenInfo": id_token_info }),
+        );
+        routes
+    }
+
+    /// Drain the capturing channel until the first CALL of `action`, returning its
+    /// payload.
+    async fn recv_call_of(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<(String, serde_json::Value)>,
+        action: &str,
+    ) -> serde_json::Value {
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await {
+                Ok(Some((seen, payload))) if seen == action => return payload,
+                Ok(Some(_)) => continue,
+                Ok(None) | Err(_) => panic!("no {action} CALL was emitted"),
+            }
+        }
+    }
+
+    /// A connected V201 CP whose CSMS answers `Authorize` with `id_token_info`.
+    async fn authorize_v201_cp(
+        id_token_info: serde_json::Value,
+    ) -> (
+        ChargePoint,
+        tokio::sync::mpsc::UnboundedReceiver<(String, serde_json::Value)>,
+    ) {
+        let (addr, rx) = spawn_mock_csms_capturing(authorize_v201_routes(id_token_info)).await;
+        let cp = ChargePoint::new(ChargePointConfig {
+            central_system_url: format!("ws://{addr}"),
+            ..ChargePointConfig::for_version(OcppVersion::V201)
+        })
+        .unwrap();
+        cp.connect().await.unwrap();
+        (cp, rx)
+    }
+
+    #[tokio::test]
+    async fn authorize_on_v201_sends_the_v201_authorize_and_returns_the_status() {
+        let (cp, mut rx) = authorize_v201_cp(serde_json::json!({"status": "Accepted"})).await;
+
+        let info = cp.authorize("TAG001").await.unwrap();
+        assert_eq!(info.status, AuthorizationStatus::Accepted);
+
+        // The wire carries the 2.0.1 shape: an idToken object, not a bare idTag.
+        let payload = recv_call_of(&mut rx, "Authorize").await;
+        assert_eq!(payload["idToken"]["idToken"], "TAG001");
+        assert_eq!(payload["idToken"]["type"], "ISO14443");
+        assert!(payload.get("idTag").is_none());
+
+        // The result refreshed the authorization cache.
+        let cached = cp.auth_cache.get("TAG001").expect("the answer is cached");
+        assert_eq!(cached.status, AuthorizationStatus::Accepted);
+    }
+
+    #[tokio::test]
+    async fn authorize_on_v201_maps_statuses_onto_the_16j_ones() {
+        for (v201, v16) in [
+            ("Accepted", AuthorizationStatus::Accepted),
+            ("Blocked", AuthorizationStatus::Blocked),
+            ("Expired", AuthorizationStatus::Expired),
+            ("Invalid", AuthorizationStatus::Invalid),
+            ("ConcurrentTx", AuthorizationStatus::ConcurrentTx),
+            ("NoCredit", AuthorizationStatus::Invalid),
+            ("NotAllowedTypeEVSE", AuthorizationStatus::Invalid),
+            ("NotAtThisLocation", AuthorizationStatus::Invalid),
+            ("NotAtThisTime", AuthorizationStatus::Invalid),
+            ("Unknown", AuthorizationStatus::Invalid),
+        ] {
+            let (cp, _rx) = authorize_v201_cp(serde_json::json!({ "status": v201 })).await;
+            let info = cp.authorize("TAG001").await.unwrap();
+            assert_eq!(info.status, v16, "2.0.1 {v201}");
+        }
+    }
+
+    #[tokio::test]
+    async fn authorize_on_v201_serves_a_cached_accepted_tag_without_asking_again() {
+        let (cp, mut rx) = authorize_v201_cp(serde_json::json!({"status": "Accepted"})).await;
+
+        assert_eq!(
+            cp.authorize("TAG001").await.unwrap().status,
+            AuthorizationStatus::Accepted
+        );
+        recv_call_of(&mut rx, "Authorize").await;
+
+        assert_eq!(
+            cp.authorize("TAG001").await.unwrap().status,
+            AuthorizationStatus::Accepted
+        );
+        let asked_again = tokio::time::timeout(std::time::Duration::from_millis(300), async {
+            loop {
+                match rx.recv().await {
+                    Some((action, _)) if action == "Authorize" => break true,
+                    Some(_) => continue,
+                    None => break false,
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(
+            !asked_again,
+            "a cached Accepted tag needs no second Authorize"
+        );
+    }
+
+    #[tokio::test]
+    async fn authorize_on_v201_fails_safe_when_the_csms_does_not_answer() {
+        // No `Authorize` route: the mock never answers, so the CALL times out.
+        let mut routes = std::collections::HashMap::new();
+        routes.insert(
+            "BootNotification".to_string(),
+            boot_response("Accepted", 3600),
+        );
+        let (addr, _rx) = spawn_mock_csms_capturing(routes).await;
+        let cp = ChargePoint::new(ChargePointConfig {
+            central_system_url: format!("ws://{addr}"),
+            call_timeout: 1,
+            ..ChargePointConfig::for_version(OcppVersion::V201)
+        })
+        .unwrap();
+        cp.connect().await.unwrap();
+
+        assert_eq!(
+            cp.authorize("TAG001").await.unwrap().status,
+            AuthorizationStatus::Invalid
+        );
+    }
+
+    #[tokio::test]
+    async fn authorize_v201_returns_the_full_answer_for_any_token_kind() {
+        let (cp, mut rx) = authorize_v201_cp(serde_json::json!({
+            "status": "NoCredit",
+            "chargingPriority": 3,
+            "language1": "vi",
+            "evseId": [1],
+            "groupIdToken": {"idToken": "FLEET-1", "type": "Central"},
+            "cacheExpiryDateTime": "2031-05-01T08:00:00Z",
+        }))
+        .await;
+
+        let response = cp
+            .authorize_v201(ocpp_types::v201::IdTokenType {
+                id_token: "MH-TOKEN".to_string(),
+                kind: ocpp_types::v201::IdTokenEnumType::Central,
+                additional_info: None,
+                custom_data: None,
+            })
+            .await
+            .unwrap();
+
+        // The 2.0.1-only status and fields survive, unmapped.
+        let info = &response.id_token_info;
+        assert_eq!(info.status, AuthorizationStatusEnumType::NoCredit);
+        assert_eq!(info.charging_priority, Some(3));
+        assert_eq!(info.evse_id, Some(vec![1]));
+        assert_eq!(
+            info.group_id_token.as_ref().map(|g| g.id_token.as_str()),
+            Some("FLEET-1")
+        );
+        let payload = recv_call_of(&mut rx, "Authorize").await;
+        assert_eq!(payload["idToken"]["type"], "Central");
+
+        // A central token is not cached: the cache answers `authorize`, which
+        // presents a bare tag as an ISO 14443 card, a different identity.
+        assert!(cp.auth_cache.get("MH-TOKEN").is_none());
+    }
+
     // --- start_transaction folds authorization onto a plug-opened transaction
     //     (#595) ---
     //
@@ -15027,9 +18034,10 @@ mod tests {
             updated["transactionInfo"]["transactionId"],
             opened.to_string()
         );
-        // An advance carries no idToken (it is an Updated, not the Started) and no
+        // The authorization event names the token that authorized (OCPP 2.0.1
+        // sends the idToken once per authorization), and carries no
         // remoteStartId (a local start, and anyway unattachable after plug time).
-        assert!(updated.get("idToken").is_none());
+        assert_eq!(updated["idToken"]["idToken"], "RFID-CAFE");
         assert!(updated["transactionInfo"].get("remoteStartId").is_none());
 
         // The session is now authorized, at Charging, and carries the authorizing
@@ -15143,8 +18151,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn tx_start_points_defaults_to_authorized() {
+    #[tokio::test]
+    async fn tx_start_points_defaults_to_authorized() {
         // The default start point is [Authorized] — a transaction opens on
         // authorization, not on cable-plug — so the simulator's long-standing
         // behavior is unchanged unless EVConnected is configured explicitly.
@@ -15153,7 +18161,12 @@ mod tests {
             config.tx_start_points,
             vec![TxStartStopPointEnumType::Authorized]
         );
-        assert!(!config.tx_opens_on_cable_plug());
+        let cp = ChargePoint::new(config).unwrap();
+        assert_eq!(
+            cp.tx_start_points().await,
+            vec![TxStartStopPointEnumType::Authorized]
+        );
+        assert!(!cp.tx_starts_on(TxStartStopPointEnumType::EVConnected).await);
     }
 
     // ---- NotifyReport tbc paging over the wire (#574) ----
@@ -16996,9 +20009,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v201_delete_certificate_is_v201_only() {
-        // A 1.6J CP has no DeleteCertificate handler (no per-use trust model), so
-        // the v201-only action is unrouted → CallError, never a CallResult.
+    async fn v201_delete_certificate_on_a_1_6j_station_is_the_security_extensions() {
+        // A 1.6J CP answers DeleteCertificate with the security extension's
+        // handler and its own store, where the certificate is not installed.
         let cp = ChargePoint::new(ChargePointConfig::for_version(OcppVersion::V16J)).unwrap();
         let hash = v201_command::v201_certificate_hash_data(
             InstallCertificateUseEnumType::CSMSRootCertificate,
@@ -17008,10 +20021,14 @@ mod tests {
             .handle_message(Message::Call(make_v201_delete_certificate(hash)))
             .await
             .unwrap();
-        assert!(
-            matches!(resp, Some(Message::CallError(_))),
-            "a 1.6J CP does not answer DeleteCertificate with a CallResult, got: {resp:?}"
-        );
+        match resp {
+            Some(Message::CallResult(result)) => {
+                assert_eq!(result.payload["status"], "NotFound");
+            }
+            other => {
+                panic!("the 1.6J security extension answers DeleteCertificate, got: {other:?}")
+            }
+        }
     }
 
     #[tokio::test]
@@ -17184,10 +20201,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v201_get_log_is_v201_only() {
+    async fn v201_get_log_on_a_1_6j_station_is_the_security_extensions() {
         use ocpp_types::v201::LogEnumType;
-        // A 1.6J CP has no GetLog handler, so the v201-only action is unrouted →
-        // CallError, never a CallResult.
+        // A 1.6J CP answers GetLog with the security extension's handler; the
+        // 2.0.1 upload state is left alone.
         let cp = ChargePoint::new(ChargePointConfig::for_version(OcppVersion::V16J)).unwrap();
         let resp = cp
             .handle_message(Message::Call(make_v201_get_log(
@@ -17197,9 +20214,10 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            matches!(resp, Some(Message::CallError(_))),
-            "a 1.6J CP does not answer GetLog with a CallResult, got: {resp:?}"
+            matches!(resp, Some(Message::CallResult(_))),
+            "the 1.6J security extension answers GetLog, got: {resp:?}"
         );
+        assert_eq!(cp.in_flight_log_upload().await, None);
     }
 
     // --- OCPP 2.0.1 UpdateFirmware (M7, issue #532) ------------------------

@@ -110,7 +110,9 @@ fn evse_of(session: &SessionRef) -> EvseType {
 ///
 /// A 1.6J `idTag` is an untyped identifier that in practice holds an RFID card's
 /// UID, so it maps onto an `ISO14443` [`IdTokenType`] — the RFID token kind.
-fn id_token_of(id_tag: &str) -> IdTokenType {
+/// `pub(crate)` so the 2.0.1 `Authorize` path presents a tag as the same token
+/// kind a `TransactionEvent` does.
+pub(crate) fn id_token_of(id_tag: &str) -> IdTokenType {
     IdTokenType {
         id_token: id_tag.to_string(),
         kind: IdTokenEnumType::Iso14443,
@@ -247,6 +249,94 @@ pub fn transaction_event_started_on_cable_plug(
     }
 }
 
+/// Build a `TransactionEvent(Started)` for a transaction **opened when the power
+/// path closes** — the start a station whose `TxStartPoint` includes
+/// `PowerPathClosed` performs (Issue #599).
+///
+/// `PowerPathClosed` is a [`TxStartStopPointEnumType`](ocpp_types::v201::TxStartStopPointEnumType)
+/// value, not a [`TriggerReasonEnumType`] one — there is no `PowerPathClosed`
+/// trigger. The
+/// contactor closing *is* a charging-state change into
+/// [`Charging`](ChargingStateEnumType::Charging), so the faithful wire tokens are
+/// `triggerReason = ChargingStateChanged`, `chargingState = Charging`, `seqNo =
+/// 0`. This mirrors [`transaction_event_started_on_cable_plug`]'s
+/// `CablePluggedIn` / `EVConnected` pairing: each opening `Started` names the
+/// physical event that reached the configured start point.
+///
+/// Like the cable-plug open it carries **no** authorizing `idToken` (the open is
+/// the physical contactor-close, not an authorization) and **no** `meterValue`
+/// (the driver hook [`ChargePoint::power_path_closed`](crate::ChargePoint::power_path_closed)
+/// takes only the EVSE id, so there is no `meter_start` to stamp; the energy
+/// reading rides the periodic sampler once authorization folds onto the
+/// transaction). Both fields are optional in the 2.0.1 `TransactionEvent` schema.
+/// `seqNo` is fixed at `0` — a `Started` is always a transaction's first event.
+#[must_use]
+pub fn transaction_event_started_on_power_path_close(
+    session: &SessionRef,
+    timestamp: &str,
+) -> TransactionEventRequest {
+    TransactionEventRequest {
+        event_type: TransactionEventEnumType::Started,
+        timestamp: timestamp.to_string(),
+        trigger_reason: TriggerReasonEnumType::ChargingStateChanged,
+        seq_no: 0,
+        transaction_info: TransactionType {
+            transaction_id: session.transaction_id.to_string(),
+            charging_state: Some(ChargingStateEnumType::Charging),
+            time_spent_charging: None,
+            stopped_reason: None,
+            remote_start_id: None,
+            custom_data: None,
+        },
+        offline: None,
+        number_of_phases_used: None,
+        cable_max_current: None,
+        reservation_id: None,
+        evse: Some(evse_of(session)),
+        meter_value: None,
+        id_token: None,
+        custom_data: None,
+    }
+}
+
+/// Build a `TransactionEvent(Started)` for a transaction **opened when an EV is
+/// detected in the parking bay** — the start a station whose `TxStartPoint`
+/// includes `ParkingBayOccupancy` performs.
+///
+/// The vehicle is in the bay but not yet connected, authorized or charging, so
+/// the event reports `triggerReason = EVDetected`, `chargingState = Idle`,
+/// `seqNo = 0`, and carries **no** `idToken` and **no** `meterValue`. The
+/// transaction then advances as the vehicle plugs in
+/// ([`transaction_event_cable_plugged_in`]) and is authorized.
+#[must_use]
+pub(crate) fn transaction_event_started_on_ev_detected(
+    session: &SessionRef,
+    timestamp: &str,
+) -> TransactionEventRequest {
+    TransactionEventRequest {
+        event_type: TransactionEventEnumType::Started,
+        timestamp: timestamp.to_string(),
+        trigger_reason: TriggerReasonEnumType::EVDetected,
+        seq_no: 0,
+        transaction_info: TransactionType {
+            transaction_id: session.transaction_id.to_string(),
+            charging_state: Some(ChargingStateEnumType::Idle),
+            time_spent_charging: None,
+            stopped_reason: None,
+            remote_start_id: None,
+            custom_data: None,
+        },
+        offline: None,
+        number_of_phases_used: None,
+        cable_max_current: None,
+        reservation_id: None,
+        evse: Some(evse_of(session)),
+        meter_value: None,
+        id_token: None,
+        custom_data: None,
+    }
+}
+
 /// The periodic `Sample.Periodic` meter value: the active-import energy reading,
 /// plus — when `bounded_power_w` is `Some` — a `Power.Active.Import` reading of
 /// the profile-bounded power the station may draw (slice 7e, Issue #455).
@@ -337,6 +427,33 @@ pub fn transaction_event_updated(
     }
 }
 
+/// The two 2.0.1 fields an `Ended` event carries to say why the transaction
+/// stopped: `transactionInfo.stoppedReason` and the event's `triggerReason`.
+///
+/// An explicit stop derives both from a 1.6J [`Reason`] ([`EndReasons::from_reason`]).
+/// A stop point that fires on a charging-state change (the `EnergyTransfer` and
+/// `PowerPathClosed` `TxStopPoint`s) needs a pair the 1.6J `Reason` cannot name
+/// — `stoppedReason = StoppedByEV` has no 1.6J twin — so the pair can also be
+/// built directly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EndReasons {
+    /// `transactionInfo.stoppedReason` of the `Ended` event.
+    pub(crate) stopped_reason: ReasonEnumType,
+    /// `triggerReason` of the `Ended` event.
+    pub(crate) trigger_reason: TriggerReasonEnumType,
+}
+
+impl EndReasons {
+    /// The pair a 1.6J `reason` maps to ([`reason_to_v201`] and
+    /// [`reason_to_v201_trigger`]).
+    pub(crate) fn from_reason(reason: Reason) -> Self {
+        Self {
+            stopped_reason: reason_to_v201(reason),
+            trigger_reason: reason_to_v201_trigger(reason),
+        }
+    }
+}
+
 /// Build a `TransactionEvent(Ended)` — the final event of a transaction.
 ///
 /// `chargingState = Idle`, a `Transaction.End` meter reading, and both 2.0.1
@@ -353,16 +470,36 @@ pub fn transaction_event_ended(
     reason: Reason,
     timestamp: &str,
 ) -> TransactionEventRequest {
+    transaction_event_ended_with(
+        session,
+        seq_no,
+        id_tag,
+        meter_stop_wh,
+        EndReasons::from_reason(reason),
+        timestamp,
+    )
+}
+
+/// As [`transaction_event_ended`], but with the `stoppedReason` / `triggerReason`
+/// pair given explicitly instead of derived from a 1.6J `Reason`.
+pub(crate) fn transaction_event_ended_with(
+    session: &SessionRef,
+    seq_no: i32,
+    id_tag: &str,
+    meter_stop_wh: f64,
+    end_reasons: EndReasons,
+    timestamp: &str,
+) -> TransactionEventRequest {
     TransactionEventRequest {
         event_type: TransactionEventEnumType::Ended,
         timestamp: timestamp.to_string(),
-        trigger_reason: reason_to_v201_trigger(reason),
+        trigger_reason: end_reasons.trigger_reason,
         seq_no,
         transaction_info: TransactionType {
             transaction_id: session.transaction_id.to_string(),
             charging_state: Some(ChargingStateEnumType::Idle),
             time_spent_charging: None,
-            stopped_reason: Some(reason_to_v201(reason)),
+            stopped_reason: Some(end_reasons.stopped_reason),
             remote_start_id: None,
             custom_data: None,
         },
@@ -376,7 +513,9 @@ pub fn transaction_event_ended(
             ReadingContextEnumType::TransactionEnd,
             timestamp,
         )),
-        id_token: Some(id_token_of(id_tag)),
+        // A transaction nobody authorized (opened and ended by the vehicle
+        // alone) has no token to report.
+        id_token: (!id_tag.is_empty()).then(|| id_token_of(id_tag)),
         custom_data: None,
     }
 }
@@ -920,6 +1059,9 @@ mod tests {
             // The transaction-*opening* cable-plug Started (pre-authorization,
             // EVConnected, seqNo 0) must also satisfy the schema (#582).
             transaction_event_started_on_cable_plug(&s, TS),
+            // The transaction-*opening* power-path-close Started (ChargingStateChanged,
+            // Charging, seqNo 0) must also satisfy the schema (#599).
+            transaction_event_started_on_power_path_close(&s, TS),
         ] {
             let payload = serde_json::to_value(&req).unwrap();
             assert!(
@@ -1020,5 +1162,136 @@ mod tests {
         assert_eq!(payload["triggerReason"], "CablePluggedIn");
         assert_eq!(payload["seqNo"], 0);
         assert_eq!(payload["transactionInfo"]["chargingState"], "EVConnected");
+    }
+
+    #[test]
+    fn started_on_ev_detected_opens_idle_with_no_token_and_no_reading() {
+        let s = session();
+        let req = transaction_event_started_on_ev_detected(&s, TS);
+
+        assert_eq!(req.event_type, TransactionEventEnumType::Started);
+        assert_eq!(req.trigger_reason, TriggerReasonEnumType::EVDetected);
+        assert_eq!(req.seq_no, 0);
+        assert_eq!(req.transaction_info.transaction_id, "42");
+        // The vehicle is in the bay but not plugged in, authorized or charging.
+        assert_eq!(
+            req.transaction_info.charging_state,
+            Some(ChargingStateEnumType::Idle)
+        );
+        assert!(req.transaction_info.stopped_reason.is_none());
+        assert!(req.id_token.is_none());
+        assert!(req.meter_value.is_none());
+        let evse = req.evse.as_ref().expect("started carries evse");
+        assert_eq!((evse.id, evse.connector_id), (1, Some(1)));
+
+        let payload = serde_json::to_value(&req).unwrap();
+        assert_eq!(payload["triggerReason"], "EVDetected");
+        assert_eq!(payload["transactionInfo"]["chargingState"], "Idle");
+    }
+
+    #[test]
+    fn ended_with_explicit_reasons_reports_them_instead_of_the_16j_mapping() {
+        let s = session();
+        let req = transaction_event_ended_with(
+            &s,
+            4,
+            "RFID-CAFE",
+            2000.0,
+            EndReasons {
+                stopped_reason: ReasonEnumType::StoppedByEV,
+                trigger_reason: TriggerReasonEnumType::ChargingStateChanged,
+            },
+            TS,
+        );
+        assert_eq!(req.event_type, TransactionEventEnumType::Ended);
+        assert_eq!(
+            req.trigger_reason,
+            TriggerReasonEnumType::ChargingStateChanged
+        );
+        assert_eq!(
+            req.transaction_info.stopped_reason,
+            Some(ReasonEnumType::StoppedByEV)
+        );
+        assert_eq!(
+            req.transaction_info.charging_state,
+            Some(ChargingStateEnumType::Idle)
+        );
+        assert_eq!(req.seq_no, 4);
+        assert_eq!(req.id_token.as_ref().unwrap().id_token, "RFID-CAFE");
+
+        // The 1.6J-reason builder is the same event with the derived pair.
+        assert_eq!(
+            transaction_event_ended(&s, 4, "RFID-CAFE", 2000.0, Reason::EVDisconnected, TS),
+            transaction_event_ended_with(
+                &s,
+                4,
+                "RFID-CAFE",
+                2000.0,
+                EndReasons::from_reason(Reason::EVDisconnected),
+                TS
+            )
+        );
+        assert_eq!(
+            EndReasons::from_reason(Reason::EVDisconnected),
+            EndReasons {
+                stopped_reason: ReasonEnumType::EVDisconnected,
+                trigger_reason: TriggerReasonEnumType::EVDeparted,
+            }
+        );
+    }
+
+    #[test]
+    fn started_on_power_path_close_carries_charging_started_shape() {
+        let s = session();
+        // A station whose TxStartPoint includes PowerPathClosed: the contactor
+        // closing opens the transaction as its Started event (#599).
+        let req = transaction_event_started_on_power_path_close(&s, TS);
+
+        // It is a real Started (not an interim Updated), at seqNo 0.
+        assert_eq!(req.event_type, TransactionEventEnumType::Started);
+        // There is no PowerPathClosed trigger: the contactor closing is a
+        // charging-state change into Charging.
+        assert_eq!(
+            req.trigger_reason,
+            TriggerReasonEnumType::ChargingStateChanged
+        );
+        assert_eq!(req.seq_no, 0);
+        assert_eq!(req.transaction_info.transaction_id, "42");
+        // Opens at Charging (the power path is closed), not EVConnected.
+        assert_eq!(
+            req.transaction_info.charging_state,
+            Some(ChargingStateEnumType::Charging)
+        );
+        assert!(req.transaction_info.stopped_reason.is_none());
+        // No remote-start request to correlate (a power-path-close is a local start).
+        assert!(req.transaction_info.remote_start_id.is_none());
+        // Pre-authorization open, and the driver hook carries no meter start: no
+        // idToken, no meterValue — both ride the later authorization fold / sampler.
+        assert!(
+            req.id_token.is_none(),
+            "the power-path-close open performs no authorization"
+        );
+        assert!(
+            req.meter_value.is_none(),
+            "the power-path-close open stamps no Transaction.Begin reading"
+        );
+        // The evse binding is present so the CSMS knows which EVSE opened.
+        let evse = req.evse.as_ref().expect("started carries evse");
+        assert_eq!(evse.id, 1);
+        assert_eq!(evse.connector_id, Some(1));
+    }
+
+    #[test]
+    fn started_on_power_path_close_round_trips_the_exact_wire_tokens() {
+        // A transaction-opening power-path-close serializes as eventType = Started
+        // with triggerReason = ChargingStateChanged and chargingState = Charging —
+        // the exact PascalCase wire tokens a CSMS reads.
+        let s = session();
+        let req = transaction_event_started_on_power_path_close(&s, TS);
+        let payload = serde_json::to_value(&req).unwrap();
+        assert_eq!(payload["eventType"], "Started");
+        assert_eq!(payload["triggerReason"], "ChargingStateChanged");
+        assert_eq!(payload["seqNo"], 0);
+        assert_eq!(payload["transactionInfo"]["chargingState"], "Charging");
     }
 }

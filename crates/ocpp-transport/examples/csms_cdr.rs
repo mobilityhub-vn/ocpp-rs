@@ -25,7 +25,7 @@
 //! accepted `StartTransaction` → `StopTransaction` pair. The end-to-end wiring
 //! over a real WebSocket is pinned by `tests/transaction_events.rs`.
 //!
-//! Run with: `cargo run -p ocpp-transport --example csms_cdr`
+//! Run with: `cargo run -p mobilityhub-ocpp-transport --example csms_cdr`
 
 use std::collections::HashMap;
 

@@ -1,6 +1,6 @@
-//! Property-based fuzz sweep over the **object-form CALLERROR recovery** trust
-//! boundary — the object-form complement to `decode_fuzz_robustness.rs`'s
-//! array-form sweep (Issue #406 / #408). Part of **M8 — Conformance** (Issue
+//! Property-based fuzz sweep over the **CALLERROR recovery** trust boundary —
+//! the complement to `decode_fuzz_robustness.rs`'s `RawMessage` sweep (Issue
+//! #406 / #408). Part of **M8 — Conformance** (Issue
 //! #409). Test-only; no production code.
 //!
 //! ## The second trust boundary
@@ -18,21 +18,21 @@
 //! frame*. Rather than drop it (which would leave the correlated `call()` hanging
 //! to its 30 s timeout, surfacing a misleading [`OcppError::Timeout`]),
 //! `recover_inbound_call_error` pulls `unique_id` / `error_code` /
-//! `error_description` / `error_details` out of the parsed
-//! [`serde_json::Value`] by string keys and reshapes them into a
+//! `error_description` / `error_details` out of the parsed OCPP-J array
+//! `[4, uniqueId, errorCode, errorDescription, errorDetails]` by position and reshapes them into a
 //! [`RawMessage::CallError`], reusing the #260-hardened `into_message` as the
 //! single source of truth for the code→error mapping.
 //!
 //! That path takes **untrusted `text` off the wire** and indexes into a
-//! `Value` by string keys, so — exactly like the reference's `unpack` — it must
+//! `Value` by position, so — exactly like the reference's `unpack` — it must
 //! never panic, hang, or surface an unexpected result on arbitrary input. Its
 //! contract is tighter than the primary decoder's: it returns
-//!   * `None` — the frame is not an object-form CALLERROR, or carries no string
+//!   * `None` — the frame is not a CALLERROR array, or carries no string
 //!     `unique_id` / `error_code`, so there is nothing to correlate; or
 //!   * `Some((unique_id, err))` where `err` is exactly one of two sanctioned
-//!     variants — [`OcppError::CallError`] for a code in the 12-member
+//!     variants — [`OcppError::CallError`] for a code in the 14-member
 //!     [`CallErrorCode`] set, or [`OcppError::ProtocolViolation`] for an
-//!     out-of-spec code — and `unique_id` is the peer's `"1"` echoed back
+//!     out-of-spec code — and `unique_id` is the peer's element 1 echoed back
 //!     verbatim so the pending call is resolved against the right key.
 //!
 //! ## What this pins that the hand-crafted suite doesn't
@@ -41,10 +41,10 @@
 //! `crates/ocpp-types/src/message.rs` and the wire-level integration suite
 //! `crates/ocpp-conformance/tests/wire_level_call_error.rs` (Issue #383). Those
 //! assert named, hand-picked inputs. This adds the **property-based sweep**: it
-//! feeds arbitrary bytes / strings / JSON and object-form CALLERROR frames with
+//! feeds arbitrary bytes / strings / JSON and CALLERROR frames with
 //! arbitrary codes, asserting the never-panic + sanctioned-return contract holds
 //! across the whole input space, and that the known-vs-unknown `error_code` split
-//! is exactly the 12-member set. A hardening regression that made some malformed
+//! is exactly the 14-member set. A hardening regression that made some malformed
 //! frame panic, or a mapping change that reclassified a code, would slip past the
 //! fixed cases but fail here.
 //!
@@ -63,7 +63,7 @@ use ocpp_types::{recover_inbound_call_error, CallErrorCode, OcppError};
 use proptest::prelude::*;
 use serde_json::{json, Value};
 
-/// The 12 canonical spec spellings `into_message` recognizes — the exact set that
+/// The 14 canonical spec spellings `into_message` recognizes — the exact set that
 /// separates a recovered [`OcppError::CallError`] from an
 /// [`OcppError::ProtocolViolation`]. Kept in sync with
 /// `CallErrorCode::as_str` (`crates/ocpp-types/src/error.rs`); the
@@ -82,6 +82,8 @@ const SPEC_CODES: &[&str] = &[
     "OccurrenceConstraintViolation",
     "TypeConstraintViolation",
     "GenericError",
+    "RpcFrameworkError",
+    "MessageTypeNotSupported",
 ];
 
 /// Assert a recovery result upholds the trust-boundary contract: either `None`,
@@ -123,8 +125,8 @@ fn arb_json() -> impl Strategy<Value = Value> {
     })
 }
 
-/// An object-form CALLERROR frame `{"0":"CALLERROR","1":id,"2":code,"3":desc,
-/// "4":details}` with an arbitrary `code` — drawn from a mix of the 12 spec
+/// A CALLERROR frame `[4, id, code, desc, details]` with an arbitrary `code` —
+/// drawn from a mix of the 14 spec
 /// spellings and arbitrary junk so both sides of the known-vs-unknown split are
 /// exercised directly rather than left to `arb_json` stumbling onto a well-shaped
 /// frame. Returns `(id, code, is_known, text)`.
@@ -139,14 +141,8 @@ fn arb_object_call_error() -> impl Strategy<Value = (String, String, bool, Strin
     (".*", code, ".*", arb_json()).prop_map(
         |(id, code, desc, details): (String, String, String, Value)| {
             let is_known = SPEC_CODES.contains(&code.as_str());
-            let text = serde_json::to_string(&json!({
-                "0": "CALLERROR",
-                "1": id,
-                "2": code,
-                "3": desc,
-                "4": details,
-            }))
-            .expect("serde_json::Value always serializes");
+            let text = serde_json::to_string(&json!([4, id, code, desc, details]))
+                .expect("serde_json::Value always serializes");
             (id, code, is_known, text)
         },
     )
@@ -156,7 +152,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
     /// Arbitrary raw bytes (including non-UTF-8, lossily decoded to text the way a
-    /// recv loop would see it) — the object-form analog of the reference's
+    /// recv loop would see it) — the analog of the reference's
     /// `@given(binary())`. Never panics; return is `None` or a sanctioned
     /// `Some((_, err))`.
     #[test]
@@ -173,24 +169,24 @@ proptest! {
     }
 
     /// Arbitrary valid JSON serialized to text — exercises the `Value`-indexing
-    /// path (objects with unexpected key/value shapes) past the raw-text bounce.
+    /// path (arrays and objects of unexpected shapes) past the raw-text bounce.
     #[test]
     fn recover_arbitrary_json_is_safe(value in arb_json()) {
         let text = serde_json::to_string(&value).expect("serde_json::Value always serializes");
         assert_recover_is_safe(&text)?;
     }
 
-    /// Object-form CALLERROR frames with arbitrary codes: recovery always
-    /// succeeds (string `"1"` + string `"2"` are present), echoes the `unique_id`
-    /// back **verbatim**, and maps the code to `CallError` iff it is one of the 12
-    /// spec spellings, else `ProtocolViolation` — the object-form image of
+    /// CALLERROR frames with arbitrary codes: recovery always succeeds (string
+    /// elements 1 and 2 are present), echoes the `unique_id` back **verbatim**,
+    /// and maps the code to `CallError` iff it is one of the 14 spec spellings,
+    /// else `ProtocolViolation` — the image of
     /// `CallError.to_exception`.
     #[test]
     fn recover_object_call_error_splits_known_from_unknown(
         (id, code, is_known, text) in arb_object_call_error()
     ) {
         let (recovered_id, err) = recover_inbound_call_error(&text)
-            .expect("an object-form CALLERROR with string id + code must recover");
+            .expect("a CALLERROR with string id + code must recover");
 
         prop_assert_eq!(&recovered_id, &id, "the correlation key must survive verbatim");
 
@@ -231,10 +227,9 @@ proptest! {
 #[test]
 fn recover_named_cases() {
     // Known code → typed CallError with code/description/details intact.
-    let known = serde_json::to_string(&json!({
-        "0": "CALLERROR", "1": "uid-known", "2": "InternalError",
-        "3": "central system unavailable", "4": {"retryAfter": 30},
-    }))
+    let known = serde_json::to_string(&json!([
+        4, "uid-known", "InternalError", "central system unavailable", {"retryAfter": 30}
+    ]))
     .unwrap();
     assert_eq!(
         recover_inbound_call_error(&known),
@@ -249,10 +244,8 @@ fn recover_named_cases() {
     );
 
     // Out-of-spec code → ProtocolViolation naming the code, id preserved.
-    let unknown = serde_json::to_string(&json!({
-        "0": "CALLERROR", "1": "uid-teapot", "2": "418", "3": "I'm a teapot", "4": {},
-    }))
-    .unwrap();
+    let unknown =
+        serde_json::to_string(&json!([4, "uid-teapot", "418", "I'm a teapot", {}])).unwrap();
     match recover_inbound_call_error(&unknown) {
         Some((id, OcppError::ProtocolViolation { message })) => {
             assert_eq!(id, "uid-teapot");
@@ -262,14 +255,11 @@ fn recover_named_cases() {
     }
 
     // Decline cases → None (nothing to correlate), never a panic.
-    let not_a_call_error =
-        serde_json::to_string(&json!({"0": "CALL", "1": "u", "2": "Heartbeat", "3": {}})).unwrap();
+    let not_a_call_error = serde_json::to_string(&json!([2, "u", "Heartbeat", {}])).unwrap();
     assert!(recover_inbound_call_error(&not_a_call_error).is_none());
-    let missing_uid =
-        serde_json::to_string(&json!({"0": "CALLERROR", "2": "418", "3": "d", "4": {}})).unwrap();
+    let missing_uid = serde_json::to_string(&json!([4, null, "418", "d", {}])).unwrap();
     assert!(recover_inbound_call_error(&missing_uid).is_none());
-    let missing_code =
-        serde_json::to_string(&json!({"0": "CALLERROR", "1": "u", "3": "d", "4": {}})).unwrap();
+    let missing_code = serde_json::to_string(&json!([4, "u", null, "d", {}])).unwrap();
     assert!(recover_inbound_call_error(&missing_code).is_none());
     assert!(recover_inbound_call_error("not json at all").is_none());
     assert!(recover_inbound_call_error("").is_none());
@@ -277,21 +267,18 @@ fn recover_named_cases() {
 
 /// Guard the local [`SPEC_CODES`] mirror against drift: every code it lists must
 /// recover as a typed `CallError` (so the list contains no typo), and the count
-/// must stay at the 12 the issue references (so a new `CallErrorCode` variant
+/// must stay at the 14 OCPP 1.6J and 2.0.1 define between them (so a new `CallErrorCode` variant
 /// added upstream forces this list — and the sweep's known-vs-unknown split — to
 /// be updated deliberately rather than silently reclassifying a code as unknown.)
 #[test]
 fn spec_code_list_is_exhaustive() {
     assert_eq!(
         SPEC_CODES.len(),
-        12,
-        "the spec defines exactly 12 CALLERROR codes"
+        14,
+        "OCPP 1.6J and 2.0.1 define exactly 14 CALLERROR codes between them"
     );
     for code in SPEC_CODES {
-        let text = serde_json::to_string(&json!({
-            "0": "CALLERROR", "1": "u", "2": code, "3": "", "4": {},
-        }))
-        .unwrap();
+        let text = serde_json::to_string(&json!([4, "u", code, "", {}])).unwrap();
         match recover_inbound_call_error(&text) {
             Some((
                 _,

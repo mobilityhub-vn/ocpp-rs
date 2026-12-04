@@ -52,12 +52,12 @@ use ocpp_messages::schema_validation::SchemaValidator;
 use ocpp_messages::serialization::MessageSerializer;
 use ocpp_types::v16j::ChargingSchedulePeriod;
 use ocpp_types::v201::SampledValueType;
-use ocpp_types::{CallErrorCode, Message, OcppError, SchemaKeyword};
+use ocpp_types::{CallErrorCode, Message, OcppError, OcppVersion, SchemaKeyword};
 use serde_json::{json, Value};
 
 /// Serialize a [`Message`] through the public wire path, panicking with context
 /// on failure — the analog of the reference's `.to_json()`.
-fn wire(message: &Message, version: &str) -> String {
+fn wire(message: &Message, version: OcppVersion) -> String {
     MessageSerializer::new()
         .serialize_message(message, version)
         .unwrap_or_else(|e| panic!("serialize_message({version}) failed: {e:?}"))
@@ -96,7 +96,7 @@ fn v16j_decimal_limit_serializes_clean_and_revalidates() {
     });
 
     let msg = Message::call("SetChargingProfile".to_string(), &payload).unwrap();
-    let json_str = wire(&msg, "1.6J");
+    let json_str = wire(&msg, OcppVersion::V16J);
 
     assert!(
         json_str.contains("\"limit\":21.4"),
@@ -137,7 +137,7 @@ fn v201_decimal_value_serializes_clean_and_revalidates() {
     });
 
     let msg = Message::call("MeterValues".to_string(), &payload).unwrap();
-    let json_str = wire(&msg, "2.0.1");
+    let json_str = wire(&msg, OcppVersion::V201);
 
     assert!(
         json_str.contains("\"value\":21.4"),
@@ -184,7 +184,7 @@ fn precision_is_not_force_rounded() {
 /// of these steps panic (regression guard for mobilityhouse/ocpp#395).
 fn assert_error_serializes_to_call_error(
     validator: SchemaValidator,
-    version: &str,
+    version: OcppVersion,
     action: &str,
     bad_payload: &Value,
     expected_keyword: SchemaKeyword,
@@ -251,7 +251,7 @@ fn v16j_invalid_call_serializes_into_call_error() {
     });
     assert_error_serializes_to_call_error(
         SchemaValidator::v16j(),
-        "1.6J",
+        OcppVersion::V16J,
         "StartTransaction",
         &bad,
         SchemaKeyword::Type,
@@ -274,7 +274,7 @@ fn v201_invalid_call_serializes_into_call_error() {
     });
     assert_error_serializes_to_call_error(
         SchemaValidator::v201(),
-        "2.0.1",
+        OcppVersion::V201,
         "TransactionEvent",
         &bad,
         SchemaKeyword::Type,

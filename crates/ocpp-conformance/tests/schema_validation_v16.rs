@@ -32,7 +32,7 @@
 
 use ocpp_messages::schema_validation::SchemaValidator;
 use ocpp_messages::serialization::{format, MessageSerializer};
-use ocpp_types::{OcppError, SchemaKeyword};
+use ocpp_types::{OcppError, OcppVersion, SchemaKeyword};
 use serde_json::{json, Value};
 
 /// Assert a payload violates its CALL schema with exactly the expected keyword,
@@ -311,7 +311,7 @@ fn keyword_to_call_error_code_table_is_pinned() {
 /// analog — a malformed frame the peer sent).
 #[test]
 fn framing_invalid_json_is_rejected() {
-    match MessageSerializer::new().deserialize_message("\u{1}", "1.6J") {
+    match MessageSerializer::new().deserialize_message("\u{1}", OcppVersion::V16J) {
         Err(OcppError::Json { .. }) => {}
         other => panic!("expected Json error for invalid JSON, got {other:?}"),
     }
@@ -356,7 +356,9 @@ fn framing_invalid_message_type_id_is_protocol_violation() {
 
     // Through the real deserialize path, an otherwise-Call-shaped frame with a
     // bad MessageTypeId surfaces as `InvalidMessageType` from `into_message`.
-    match MessageSerializer::new().deserialize_message(r#"[5,"1","Heartbeat",{}]"#, "1.6J") {
+    match MessageSerializer::new()
+        .deserialize_message(r#"[5,"1","Heartbeat",{}]"#, OcppVersion::V16J)
+    {
         Err(OcppError::InvalidMessageType(5)) => {}
         other => panic!("expected InvalidMessageType(5) via deserialize, got {other:?}"),
     }

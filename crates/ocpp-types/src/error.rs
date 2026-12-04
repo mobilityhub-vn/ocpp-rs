@@ -4,6 +4,7 @@ use thiserror::Error;
 
 /// Main error type for OCPP operations
 #[derive(Error, Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum OcppError {
     /// Invalid message type identifier
     #[error("Invalid message type: {0}")]
@@ -97,14 +98,6 @@ pub enum OcppError {
     #[error("Invalid state for operation: {operation}, current state: {state}")]
     InvalidState { operation: String, state: String },
 
-    /// Rate limit exceeded
-    #[error("Rate limit exceeded for {operation}")]
-    RateLimitExceeded { operation: String },
-
-    /// Database error
-    #[error("Database error: {message}")]
-    Database { message: String },
-
     /// A CALL received a CALLERROR response from the remote endpoint.
     /// Carries the structured error code, human-readable description, and
     /// optional detail payload from the CALLERROR frame.
@@ -133,6 +126,7 @@ pub enum OcppError {
 /// `SchemaValidator` collapses the rich `jsonschema` error set down to one of
 /// these so the CALLERROR layer can pick a faithful error code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SchemaKeyword {
     /// `type` — wrong JSON type (e.g. string where an integer is expected).
     Type,
@@ -222,6 +216,7 @@ impl From<&crate::message::CallErrorMessage> for OcppError {
 /// OCPP Call Error codes as defined in the specification
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[non_exhaustive]
 pub enum CallErrorCode {
     /// Requested Action is not known by receiver
     NotImplemented,
@@ -276,6 +271,14 @@ pub enum CallErrorCode {
 
     /// Any other error not covered by the above
     GenericError,
+
+    /// **OCPP 2.0.1**: the content of the frame is not a valid RPC request,
+    /// for example its MessageId could not be read (part 4, section 4.3).
+    RpcFrameworkError,
+
+    /// **OCPP 2.0.1**: a frame arrived with a MessageTypeId this
+    /// implementation does not support (part 4, section 4.3).
+    MessageTypeNotSupported,
 }
 
 impl std::error::Error for CallErrorCode {}
@@ -301,11 +304,30 @@ impl std::fmt::Display for CallErrorCode {
             }
             CallErrorCode::TypeConstraintViolation => write!(f, "Type constraint violation"),
             CallErrorCode::GenericError => write!(f, "Generic error"),
+            CallErrorCode::RpcFrameworkError => write!(f, "RPC framework error"),
+            CallErrorCode::MessageTypeNotSupported => write!(f, "Message type not supported"),
         }
     }
 }
 
 impl CallErrorCode {
+    /// This code as `version` spells it. A malformed payload is
+    /// `FormationViolation` in OCPP 1.6J and `FormatViolation` in OCPP 2.0.1;
+    /// every other code is returned unchanged.
+    #[must_use]
+    pub fn for_version(self, version: crate::OcppVersion) -> Self {
+        match self {
+            CallErrorCode::FormationViolation | CallErrorCode::FormatViolation => {
+                if version == crate::OcppVersion::V201 {
+                    CallErrorCode::FormatViolation
+                } else {
+                    CallErrorCode::FormationViolation
+                }
+            }
+            code => code,
+        }
+    }
+
     /// Convert to string as defined in OCPP spec
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -321,6 +343,8 @@ impl CallErrorCode {
             CallErrorCode::OccurrenceConstraintViolation => "OccurrenceConstraintViolation",
             CallErrorCode::TypeConstraintViolation => "TypeConstraintViolation",
             CallErrorCode::GenericError => "GenericError",
+            CallErrorCode::RpcFrameworkError => "RpcFrameworkError",
+            CallErrorCode::MessageTypeNotSupported => "MessageTypeNotSupported",
         }
     }
 
@@ -380,6 +404,15 @@ impl CallErrorCode {
                  violates data type constraints (e.g. \u{201c}somestring\u{201d}: 12)"
             }
             CallErrorCode::GenericError => "Any other error not all other OCPP defined errors",
+            // OCPP 2.0.1 part 4, table "Valid Error Codes".
+            CallErrorCode::RpcFrameworkError => {
+                "Content of the call is not a valid RPC Request, for example: MessageId could \
+                 not be read."
+            }
+            CallErrorCode::MessageTypeNotSupported => {
+                "A message with an Message Type Number received that is not supported by this \
+                 implementation."
+            }
         }
     }
 }

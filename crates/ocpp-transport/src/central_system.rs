@@ -10,10 +10,16 @@
 //! | `BootNotification` | `Accepted` + configurable `interval` + `current_time` |
 //! | `Heartbeat` | `current_time` |
 //! | `StatusNotification` | empty `{}` |
+//! | `MeterValues`, `DiagnosticsStatusNotification`, `FirmwareStatusNotification` | empty `{}` (acknowledge) |
+//! | `LogStatusNotification`, `SecurityEventNotification`, `SignedFirmwareStatusNotification` (security extension) | empty `{}` (acknowledge) |
+//! | `DataTransfer` | `UnknownVendorId`, the spec answer of a CSMS that knows no vendor extension |
 //!
-//! `Authorize` / `StartTransaction` / `StopTransaction` defaults are
-//! intentionally **out of scope** — they live in M3, where authorization and
-//! transaction policy is decided. This module is strictly the boot-time trio.
+//! The notifications carry nothing to decide, so a stock CSMS acknowledges them
+//! (and the server surfaces `MeterValues` as a typed event). `Authorize`,
+//! `StartTransaction`, `StopTransaction` and `SignCertificate` have **no**
+//! default: they encode authorization, transaction and certificate policy,
+//! which each deployment decides. Register them in the `customize` step of
+//! [`central_system_service`].
 //!
 //! The defaults are overridable: register your own `@on` for any action *after*
 //! the defaults are installed and it replaces the default, matching
@@ -23,10 +29,18 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use ocpp_messages::v16j::{
-    BootNotificationRequest, BootNotificationResponse, HeartbeatRequest, HeartbeatResponse,
-    RegistrationStatus, StatusNotificationRequest, StatusNotificationResponse,
+    BootNotificationRequest, BootNotificationResponse, DataTransferRequest, DataTransferResponse,
+    DiagnosticsStatusNotificationRequest, DiagnosticsStatusNotificationResponse,
+    FirmwareStatusNotificationRequest, FirmwareStatusNotificationResponse, HeartbeatRequest,
+    HeartbeatResponse, LogStatusNotificationRequest, LogStatusNotificationResponse,
+    MeterValuesRequest, MeterValuesResponse, RegistrationStatus, SecurityEventNotificationRequest,
+    SecurityEventNotificationResponse, SignedFirmwareStatusNotificationRequest,
+    SignedFirmwareStatusNotificationResponse, StatusNotificationRequest,
+    StatusNotificationResponse,
 };
 use ocpp_messages::{ActionDispatcher, SchemaValidator};
+use ocpp_types::v16j::DataTransferStatus;
+use ocpp_types::OcppVersion;
 use tokio::sync::mpsc;
 
 use crate::server::OcppServer;
@@ -37,6 +51,7 @@ use crate::{DispatchHandler, MessageHandler, TransportConfig, TransportEvent};
 /// Lets callers simulate `Pending`/`Rejected` boot flows and tune the heartbeat
 /// interval the CSMS advertises, without writing their own handlers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CentralSystemConfig {
     /// Heartbeat interval (seconds) returned in the `BootNotification` response.
     ///
@@ -113,6 +128,46 @@ pub fn register_default_handlers(dispatcher: &mut ActionDispatcher, config: Cent
 
     dispatcher
         .on(|_req: StatusNotificationRequest| async move { Ok(StatusNotificationResponse {}) });
+
+    // Notifications: nothing to decide, so acknowledge.
+    dispatcher.on(|_req: MeterValuesRequest| async move { Ok(MeterValuesResponse {}) });
+    dispatcher.on(|_req: DiagnosticsStatusNotificationRequest| async move {
+        Ok(DiagnosticsStatusNotificationResponse {})
+    });
+    dispatcher.on(|_req: FirmwareStatusNotificationRequest| async move {
+        Ok(FirmwareStatusNotificationResponse {})
+    });
+    dispatcher.on(|_req: LogStatusNotificationRequest| async move {
+        Ok(LogStatusNotificationResponse {})
+    });
+    dispatcher.on(|_req: SecurityEventNotificationRequest| async move {
+        Ok(SecurityEventNotificationResponse {})
+    });
+    dispatcher.on(|_req: SignedFirmwareStatusNotificationRequest| async move {
+        Ok(SignedFirmwareStatusNotificationResponse {})
+    });
+    // A CSMS that knows no vendor extension answers `UnknownVendorId`.
+    dispatcher.on(|_req: DataTransferRequest| async move {
+        Ok(DataTransferResponse {
+            status: DataTransferStatus::UnknownVendorId,
+            data: None,
+        })
+    });
+}
+
+/// Keep only the subprotocols of `versions` in `config.sub_protocols`, in the
+/// configured order; if none of them is configured, offer them in the order
+/// given. A server built for one OCPP version must not accept a station of
+/// another in the handshake and then misread its messages.
+pub(crate) fn restrict_subprotocols(config: &mut TransportConfig, versions: &[OcppVersion]) {
+    let wanted: Vec<&str> = versions.iter().map(|v| v.subprotocol()).collect();
+    config
+        .sub_protocols
+        .retain(|p| wanted.contains(&p.as_str()));
+    config.sub_protocols.dedup();
+    if config.sub_protocols.is_empty() {
+        config.sub_protocols = wanted.iter().map(|p| p.to_string()).collect();
+    }
 }
 
 /// Batteries-included CSMS server constructor for **OCPP 1.6J**.
@@ -148,9 +203,10 @@ pub fn register_default_handlers(dispatcher: &mut ActionDispatcher, config: Cent
 /// `call()` path performs no validation, construct the server directly with
 /// [`OcppServer::new`], which defaults to no validator.
 pub fn central_system_server(
-    config: TransportConfig,
+    mut config: TransportConfig,
     handler: Arc<dyn MessageHandler>,
 ) -> (OcppServer, mpsc::UnboundedReceiver<TransportEvent>) {
+    restrict_subprotocols(&mut config, &[OcppVersion::V16J]);
     build_validated_server(config, handler, SchemaValidator::v16j())
 }
 
@@ -160,9 +216,10 @@ pub fn central_system_server(
 /// [`central_system_dispatcher_v201`](crate::central_system_dispatcher_v201) on
 /// the inbound side.
 pub fn central_system_server_v201(
-    config: TransportConfig,
+    mut config: TransportConfig,
     handler: Arc<dyn MessageHandler>,
 ) -> (OcppServer, mpsc::UnboundedReceiver<TransportEvent>) {
+    restrict_subprotocols(&mut config, &[OcppVersion::V201]);
     build_validated_server(config, handler, SchemaValidator::v201())
 }
 
@@ -232,6 +289,65 @@ pub fn central_system_service(
     customize(&mut dispatcher);
     let handler = Arc::new(DispatchHandler::new(Arc::new(dispatcher)));
     central_system_server(transport_config, handler)
+}
+
+/// One CSMS listener for **both** OCPP 1.6J and 2.0.1 stations.
+///
+/// Each station gets the handler set of the version it negotiates in the
+/// WebSocket handshake: the default 1.6J set ([`central_system_dispatcher_with`])
+/// plus `customize_v16`, or the default 2.0.1 set
+/// ([`central_system_dispatcher_v201_with`](crate::central_system_dispatcher_v201_with))
+/// plus `customize_v201`, through a [`VersionRouter`](crate::VersionRouter).
+/// Both versions validate inbound CALLs with their own schemas, and
+/// [`OcppServer::call`] validates each outbound command with the schemas of the
+/// addressed station's version.
+///
+/// `transport_config.sub_protocols` keeps its order for the two versions (the
+/// first one a station also offers is chosen); if it lists neither, the server
+/// offers `ocpp1.6` then `ocpp2.0.1`. Typed events arrive per version:
+/// `BootNotification`, `TransactionStarted`, ... from 1.6J stations and
+/// `BootNotificationV201`, `TransactionEventV201`, ... from 2.0.1 ones, and
+/// `Connected` carries each session's `ocpp_version`.
+///
+/// ```ignore
+/// let (mut server, events) = central_system_service_dual(
+///     CentralSystemConfig::default(),
+///     |v16| { v16.on(|req: AuthorizeRequest| async move { /* ... */ }); },
+///     CentralSystemConfigV201::default(),
+///     |v201| { v201.on(|req: v201::AuthorizeRequest| async move { /* ... */ }); },
+///     TransportConfig::default(),
+/// );
+/// server.start("0.0.0.0:9000").await?;
+/// ```
+pub fn central_system_service_dual(
+    v16_config: CentralSystemConfig,
+    customize_v16: impl FnOnce(&mut ActionDispatcher),
+    v201_config: crate::CentralSystemConfigV201,
+    customize_v201: impl FnOnce(&mut ActionDispatcher),
+    mut transport_config: TransportConfig,
+) -> (OcppServer, mpsc::UnboundedReceiver<TransportEvent>) {
+    let mut v16 = central_system_dispatcher_with(v16_config);
+    customize_v16(&mut v16);
+    let mut v201 = crate::central_system_dispatcher_v201_with(v201_config);
+    customize_v201(&mut v201);
+    let router = crate::VersionRouter::new()
+        .route(
+            OcppVersion::V16J,
+            Arc::new(DispatchHandler::new(Arc::new(v16))),
+        )
+        .route(
+            OcppVersion::V201,
+            Arc::new(DispatchHandler::new(Arc::new(v201))),
+        );
+    restrict_subprotocols(
+        &mut transport_config,
+        &[OcppVersion::V16J, OcppVersion::V201],
+    );
+    let (server, events) = OcppServer::new(transport_config, Arc::new(router));
+    let server = server
+        .with_validator(Arc::new(SchemaValidator::v16j()))
+        .with_validator(Arc::new(SchemaValidator::v201()));
+    (server, events)
 }
 
 #[cfg(test)]
@@ -357,15 +473,83 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn builder_registers_exactly_the_boot_trio() {
+    async fn builder_registers_the_boot_trio_and_the_notification_acks() {
         let d = central_system_dispatcher();
-        assert!(d.has_handler("BootNotification"));
-        assert!(d.has_handler("Heartbeat"));
-        assert!(d.has_handler("StatusNotification"));
-        // Transaction-era actions are intentionally absent (M3 territory).
-        assert!(!d.has_handler("Authorize"));
-        assert!(!d.has_handler("StartTransaction"));
-        assert_eq!(d.handler_count(), 3);
+        for action in [
+            "BootNotification",
+            "Heartbeat",
+            "StatusNotification",
+            "MeterValues",
+            "DiagnosticsStatusNotification",
+            "FirmwareStatusNotification",
+            "LogStatusNotification",
+            "SecurityEventNotification",
+            "SignedFirmwareStatusNotification",
+            "DataTransfer",
+        ] {
+            assert!(d.has_handler(action), "{action}");
+        }
+        // Policy decisions are left to the host.
+        for action in [
+            "Authorize",
+            "StartTransaction",
+            "StopTransaction",
+            "SignCertificate",
+        ] {
+            assert!(!d.has_handler(action), "{action}");
+        }
+        assert_eq!(d.handler_count(), 10);
+    }
+
+    #[tokio::test]
+    async fn default_notification_acks_are_schema_valid() {
+        let d = central_system_dispatcher();
+        let resp = d
+            .dispatch(
+                &CallMessage::new(
+                    "SecurityEventNotification".to_string(),
+                    json!({ "type": "FirmwareUpdated", "timestamp": "2026-12-04T10:00:00Z" }),
+                )
+                .unwrap(),
+            )
+            .await
+            .expect("acknowledged");
+        assert_eq!(resp, json!({}));
+        let resp = d
+            .dispatch(
+                &CallMessage::new("DataTransfer".to_string(), json!({ "vendorId": "acme" }))
+                    .unwrap(),
+            )
+            .await
+            .expect("answered");
+        assert_eq!(resp["status"], "UnknownVendorId");
+    }
+
+    #[test]
+    fn single_version_servers_accept_only_their_subprotocol() {
+        let mut config = TransportConfig::default();
+        restrict_subprotocols(&mut config, &[OcppVersion::V16J]);
+        assert_eq!(config.sub_protocols, vec!["ocpp1.6"]);
+
+        let mut config = TransportConfig::default();
+        restrict_subprotocols(&mut config, &[OcppVersion::V201]);
+        assert_eq!(config.sub_protocols, vec!["ocpp2.0.1"]);
+
+        // The configured order is kept for a dual listener.
+        let mut config = TransportConfig {
+            sub_protocols: vec!["ocpp2.0.1".into(), "ocpp1.6".into()],
+            ..TransportConfig::default()
+        };
+        restrict_subprotocols(&mut config, &[OcppVersion::V16J, OcppVersion::V201]);
+        assert_eq!(config.sub_protocols, vec!["ocpp2.0.1", "ocpp1.6"]);
+
+        // Nothing usable configured: the versions' own subprotocols.
+        let mut config = TransportConfig {
+            sub_protocols: vec!["ocpp2.0".into()],
+            ..TransportConfig::default()
+        };
+        restrict_subprotocols(&mut config, &[OcppVersion::V201]);
+        assert_eq!(config.sub_protocols, vec!["ocpp2.0.1"]);
     }
 
     // ── central_system_server: outbound `call()` validator wiring ────────────

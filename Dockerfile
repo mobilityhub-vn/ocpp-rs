@@ -1,65 +1,38 @@
-# Multi-stage build for ocpp-rs
-FROM rust:1.88-slim as builder
+# Demo CSMS image: builds the `csms` example of ocpp-transport and runs it.
+#
+#   docker build -t ocpp-rs-csms .
+#   docker run --rm -p 9000:9000 ocpp-rs-csms                     # OCPP 1.6J
+#   docker run --rm -p 9000:9000 ocpp-rs-csms --version 2.0.1     # OCPP 2.0.1
+#
+# Charge points connect to ws://<host>:9000/ocpp/<charge-point-id>. The server
+# speaks plain ws://; put a TLS-terminating proxy in front for wss://.
 
-# Install system dependencies
-RUN apt-get update && apt-get install -y \
-    pkg-config \
-    libssl-dev \
-    ca-certificates \
+FROM rust:1.88-slim AS builder
+
+# native-tls (used by the WebSocket client) links OpenSSL.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends pkg-config libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
-# Create app user
-RUN addgroup --gid 1001 --system ocpp && \
-    adduser --no-create-home --shell /bin/false --disabled-password --uid 1001 --system --group ocpp
-
-# Set working directory
 WORKDIR /app
-
-# Copy manifests
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
+RUN cargo build --release --locked -p mobilityhub-ocpp-transport --example csms
 
-# Build dependencies (this layer will be cached)
-RUN mkdir src && echo "fn main() {}" > src/main.rs
-RUN cargo build --release
-RUN rm -f target/release/deps/ocpp*
+FROM debian:bookworm-slim AS runtime
 
-# Build the actual application
-COPY . .
-RUN cargo build --release --package ocpp-conformance
+# `upgrade` takes the Debian security fixes published since the base tag was
+# built (trivy found fixable HIGH CVEs in libpam, zlib and zstd of
+# debian:bookworm-slim on 2026-12-05).
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && apt-get install -y --no-install-recommends ca-certificates libssl3 \
+    && rm -rf /var/lib/apt/lists/* \
+    && addgroup --gid 1001 --system ocpp \
+    && adduser --uid 1001 --system --ingroup ocpp --no-create-home --shell /bin/false ocpp
 
-# Runtime stage
-FROM debian:bookworm-slim as runtime
+COPY --from=builder /app/target/release/examples/csms /usr/local/bin/csms
 
-# Install runtime dependencies
-RUN apt-get update && apt-get install -y \
-    ca-certificates \
-    libssl3 \
-    && rm -rf /var/lib/apt/lists/*
-
-# Create app user
-RUN addgroup --gid 1001 --system ocpp && \
-    adduser --no-create-home --shell /bin/false --disabled-password --uid 1001 --system --group ocpp
-
-# Create app directory
-WORKDIR /app
-
-# Copy the binary from builder stage
-COPY --from=builder /app/target/release/ocpp-conformance /usr/local/bin/ocpp-conformance
-
-# Create necessary directories
-RUN mkdir -p /app/logs /app/data && \
-    chown -R ocpp:ocpp /app
-
-# Switch to non-root user
 USER ocpp
-
-# Expose default ports
-EXPOSE 8080
-
-# Default environment
-ENV RUST_LOG=info
-ENV RUST_BACKTRACE=1
-
-# Default command
-CMD ["ocpp-conformance"]
+EXPOSE 9000
+ENTRYPOINT ["/usr/local/bin/csms", "--listen", "0.0.0.0:9000"]

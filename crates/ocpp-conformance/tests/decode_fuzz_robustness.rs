@@ -68,7 +68,7 @@
 //! Part of **M8 — Conformance** (Issue #406). Test-only; no production code.
 
 use ocpp_messages::serialization::MessageSerializer;
-use ocpp_types::{Message, OcppError};
+use ocpp_types::{Message, OcppError, OcppVersion};
 use proptest::prelude::*;
 use serde_json::Value;
 
@@ -84,7 +84,7 @@ fn decode(bytes: &[u8]) -> Result<Message, OcppError> {
         message: format!("invalid UTF-8: {e}"),
     })?;
     // Version only selects the size limit; the decode semantics are identical.
-    MessageSerializer::new().deserialize_message(text, "1.6J")
+    MessageSerializer::new().deserialize_message(text, OcppVersion::V16J)
 }
 
 /// The closed set of error variants the decode boundary is allowed to surface.
@@ -127,7 +127,7 @@ fn assert_decode_is_safe(bytes: &[u8]) -> Result<(), TestCaseError> {
 
 /// A recursive `serde_json::Value` strategy — leaves plus bounded arrays/objects
 /// — so the sweep exercises the structural-validation path (frame-shaped arrays,
-/// object-form frames, nesting) beyond what raw random bytes reach, which are
+/// objects that are not frames, nesting) beyond what raw random bytes reach, which are
 /// almost always rejected at the JSON-parse step.
 fn arb_json() -> impl Strategy<Value = Value> {
     let leaf = prop_oneof![

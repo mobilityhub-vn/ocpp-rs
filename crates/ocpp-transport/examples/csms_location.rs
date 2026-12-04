@@ -28,7 +28,7 @@
 //! `BootNotification` followed by per-connector `StatusNotification`s. The
 //! end-to-end wiring over a real WebSocket is pinned by `tests/location_events.rs`.
 //!
-//! Run with: `cargo run -p ocpp-transport --example csms_location`
+//! Run with: `cargo run -p mobilityhub-ocpp-transport --example csms_location`
 
 use std::collections::BTreeMap;
 

@@ -308,10 +308,12 @@ fn v16j_request_from_v201(request: &V201SendLocalListRequest) -> SendLocalListRe
 /// The five 1.6J statuses map 1:1. The 2.0.1-only refusals (`NoCredit`,
 /// `NotAllowedTypeEVSE`, `NotAtThisLocation`, `NotAtThisTime`, `Unknown`) have no
 /// 1.6J equivalent; they all mean "not a usable token", which 1.6J expresses as
-/// `Invalid`. This only affects the *stored* status a future offline-auth path
-/// would read; it has no bearing on the `SendLocalList` accept/reject decision,
-/// which turns solely on version, capacity, and structure.
-fn v201_status_to_v16j(status: AuthorizationStatusEnumType) -> AuthorizationStatus {
+/// `Invalid`. For `SendLocalList` this only affects the *stored* status the
+/// offline-auth path reads; it has no bearing on the accept/reject decision,
+/// which turns solely on version, capacity, and structure. The 2.0.1
+/// [`ChargePoint::authorize`](crate::ChargePoint::authorize) uses the same
+/// mapping to answer in the 1.6J `IdTagInfo` shape.
+pub(crate) fn v201_status_to_v16j(status: AuthorizationStatusEnumType) -> AuthorizationStatus {
     match status {
         AuthorizationStatusEnumType::Accepted => AuthorizationStatus::Accepted,
         AuthorizationStatusEnumType::Blocked => AuthorizationStatus::Blocked,

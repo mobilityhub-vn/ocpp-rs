@@ -1,5 +1,5 @@
 [package]
-name = "ocpp-types"
+name = "mobilityhub-ocpp-types"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -7,9 +7,16 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+publish.workspace = true
+readme = "README.md"
 description = "Core types and data structures for OCPP protocol implementation"
 keywords.workspace = true
 categories.workspace = true
+
+# The package is `mobilityhub-ocpp-types` (RELEASING.md, "Publishing to crates.io");
+# the library keeps the import name `ocpp_types`.
+[lib]
+name = "ocpp_types"
 
 [lints]
 workspace = true
@@ -25,8 +32,3 @@ anyhow = { workspace = true }
 [dev-dependencies]
 proptest = { workspace = true }
 serde_test = "1.0"
-
-[features]
-default = []
-ocpp16j = []
-ocpp201 = []

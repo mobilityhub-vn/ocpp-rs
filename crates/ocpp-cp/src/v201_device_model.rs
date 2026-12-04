@@ -37,12 +37,12 @@
 
 use ocpp_types::v201::{
     AttributeEnumType, ClearMonitoringResultType, ClearMonitoringStatusEnumType,
-    ComponentCriterionEnumType, ComponentType, ComponentVariableType,
+    ComponentCriterionEnumType, ComponentType, ComponentVariableType, DataEnumType,
     GenericDeviceModelStatusEnumType, GetVariableStatusEnumType, MonitorBaseEnumType,
     MonitorEnumType, MonitoringCriterionEnumType, MonitoringDataType, MutabilityEnumType,
     ReportBaseEnumType, ReportDataType, SetMonitoringDataType, SetMonitoringResultType,
-    SetMonitoringStatusEnumType, SetVariableStatusEnumType, VariableAttributeType,
-    VariableMonitoringType, VariableType,
+    SetMonitoringStatusEnumType, SetVariableStatusEnumType, TxStartStopPointEnumType,
+    VariableAttributeType, VariableCharacteristicsType, VariableMonitoringType, VariableType,
 };
 use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
@@ -117,6 +117,108 @@ struct VariableEntry {
     policy: WritePolicy,
     component: ComponentType,
     variable: VariableType,
+    /// The shape a written value must have, when the variable is more than a
+    /// free string. `None` stores whatever string the CSMS writes.
+    constraint: Option<ValueConstraint>,
+    /// The typed characteristics `GetBaseReport` / `GetReport` report for the
+    /// variable, when the model declares them (`None` omits the field).
+    characteristics: Option<VariableCharacteristicsType>,
+}
+
+/// The shape a `SetVariables` value must have for a variable that is more than a
+/// free string. A value that does not fit is `Rejected` and the stored value
+/// stays as it was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ValueConstraint {
+    /// A comma-separated `MemberList` of [`TxStartStopPointEnumType`] wire
+    /// strings, each one a point the simulator can act on (see
+    /// [`SUPPORTED_TX_POINTS`]). The empty string is the empty list.
+    TxPointList,
+}
+
+/// Component the transaction start and stop point variables live on.
+pub const TX_CTRLR: &str = "TxCtrlr";
+/// `TxCtrlr` variable holding the `TxStartPoint` list.
+pub const TX_START_POINT: &str = "TxStartPoint";
+/// `TxCtrlr` variable holding the `TxStopPoint` list.
+pub const TX_STOP_POINT: &str = "TxStopPoint";
+
+/// The `TxStartStopPointEnumType` members the simulator can act on, in the order
+/// the `valuesList` characteristic reports them.
+///
+/// `DataSigned` is deliberately absent: the simulator has no signed meter value
+/// to react to, so the member cannot be modelled and `SetVariables` answers
+/// `Rejected` for it (and `ChargePoint::new` refuses a configuration that lists
+/// it).
+pub const SUPPORTED_TX_POINTS: [TxStartStopPointEnumType; 5] = [
+    TxStartStopPointEnumType::Authorized,
+    TxStartStopPointEnumType::EnergyTransfer,
+    TxStartStopPointEnumType::EVConnected,
+    TxStartStopPointEnumType::ParkingBayOccupancy,
+    TxStartStopPointEnumType::PowerPathClosed,
+];
+
+/// The wire spelling of a start/stop point, as it appears in the `MemberList`
+/// value. An exhaustive match, so a new enum member is a compile error to
+/// classify here.
+fn tx_point_wire_name(point: TxStartStopPointEnumType) -> &'static str {
+    match point {
+        TxStartStopPointEnumType::Authorized => "Authorized",
+        TxStartStopPointEnumType::DataSigned => "DataSigned",
+        TxStartStopPointEnumType::EnergyTransfer => "EnergyTransfer",
+        TxStartStopPointEnumType::EVConnected => "EVConnected",
+        TxStartStopPointEnumType::ParkingBayOccupancy => "ParkingBayOccupancy",
+        TxStartStopPointEnumType::PowerPathClosed => "PowerPathClosed",
+    }
+}
+
+/// The first member of `points` the simulator cannot act on (`DataSigned`), if
+/// any.
+pub fn unsupported_tx_point(
+    points: &[TxStartStopPointEnumType],
+) -> Option<TxStartStopPointEnumType> {
+    points
+        .iter()
+        .copied()
+        .find(|point| !SUPPORTED_TX_POINTS.contains(point))
+}
+
+/// Render a start/stop point list as its `MemberList` value: the wire strings,
+/// comma-separated, in the given order, without duplicates.
+fn format_tx_points(points: &[TxStartStopPointEnumType]) -> String {
+    let mut seen: Vec<TxStartStopPointEnumType> = Vec::with_capacity(points.len());
+    for point in points {
+        if !seen.contains(point) {
+            seen.push(*point);
+        }
+    }
+    seen.iter()
+        .map(|point| tx_point_wire_name(*point))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Parse a `MemberList` value into start/stop points. `None` when any member is
+/// not a supported point: an unknown name, `DataSigned`, or an empty member
+/// (`"A,,B"`, a trailing comma). Whitespace around a member is ignored, a
+/// repeated member counts once, and the empty string is the empty list.
+fn parse_tx_points(value: &str) -> Option<Vec<TxStartStopPointEnumType>> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut points = Vec::new();
+    for member in value.split(',') {
+        let member = member.trim();
+        let point = SUPPORTED_TX_POINTS
+            .iter()
+            .copied()
+            .find(|point| tx_point_wire_name(*point) == member)?;
+        if !points.contains(&point) {
+            points.push(point);
+        }
+    }
+    Some(points)
 }
 
 /// One installed variable monitor: the normalized identity of the
@@ -287,14 +389,16 @@ pub struct V201DeviceModel {
     /// [`FactoryDefault`] set, or [`HardWiredOnly`]. Defaults to
     /// [`DEFAULT_MONITORING_BASE`] ([`All`]) until a CSMS narrows it.
     ///
-    /// Recorded but not (fully) **enforced**: the monitor store models only the
-    /// CSMS-installed monitors and has no pre-configured / hard-wired seam yet, so
-    /// selecting a base changes no monitor's activation today. The selected base
-    /// is stored and readable ([`active_monitoring_base`]) so a future
-    /// pre-configured-monitor seam can honor it — mirroring how the reporting
-    /// level ([`active_monitoring_level`]) landed before the emitter that reads
-    /// it. Because the store has no hard-wired monitors, [`HardWiredOnly`] is a
-    /// modeled seam — see [`set_monitoring_base`].
+    /// A stored selector with nothing to gate (Issue #601, decided for 1.0): the
+    /// base chooses among a station's *pre-configured* monitor sets, and this
+    /// simulator ships none — every monitor it holds is CSMS-installed through
+    /// `SetVariableMonitoring` and is active under every base. So selecting
+    /// [`All`] or [`FactoryDefault`] is recorded and readable
+    /// ([`active_monitoring_base`]) but changes no monitor's activation, by
+    /// construction rather than as pending work. [`HardWiredOnly`] would ask for
+    /// a hard-wired set the station does not have, so it is answered
+    /// `NotSupported` — see [`set_monitoring_base`]. The reporting **level**
+    /// ([`active_monitoring_level`]) is the monitoring gate that is enforced.
     ///
     /// [`All`]: MonitorBaseEnumType::All
     /// [`FactoryDefault`]: MonitorBaseEnumType::FactoryDefault
@@ -387,6 +491,8 @@ impl V201DeviceModel {
                     instance: None,
                     custom_data: None,
                 },
+                constraint: None,
+                characteristics: None,
             });
         entry.policy = policy;
         let value = value.into();
@@ -453,7 +559,103 @@ impl V201DeviceModel {
                 reboot_required: true,
             },
         );
+        // TxCtrlr — which events start and stop a transaction. The defaults are
+        // the simulator's long-standing behavior: a transaction starts on
+        // authorization and ends only through an explicit stop.
+        model.seed_tx_points(&[TxStartStopPointEnumType::Authorized], &[]);
         model
+    }
+
+    /// Seed (or reset) `TxCtrlr.TxStartPoint` and `TxCtrlr.TxStopPoint` from the
+    /// given point lists.
+    ///
+    /// Both are `MemberList` variables, readable and writable through
+    /// `GetVariables` / `SetVariables`: the `Actual` value is the wire strings,
+    /// comma-separated, and a write is `Rejected` unless every member is one of
+    /// [`SUPPORTED_TX_POINTS`]. They report a `MemberList` characteristic whose
+    /// `valuesList` is the supported set. The stored value is what
+    /// [`tx_start_points`](Self::tx_start_points) and
+    /// [`tx_stop_points`](Self::tx_stop_points) read back, so the model is the
+    /// single source of truth the charge point acts on.
+    ///
+    /// A member outside [`SUPPORTED_TX_POINTS`] (`DataSigned`) is dropped; the
+    /// charge point's constructor refuses such a configuration before it gets
+    /// here ([`unsupported_tx_point`]).
+    pub fn seed_tx_points(
+        &mut self,
+        start: &[TxStartStopPointEnumType],
+        stop: &[TxStartStopPointEnumType],
+    ) {
+        let supported = |points: &[TxStartStopPointEnumType]| {
+            points
+                .iter()
+                .copied()
+                .filter(|point| SUPPORTED_TX_POINTS.contains(point))
+                .collect::<Vec<_>>()
+        };
+        for (variable, points) in [
+            (TX_START_POINT, supported(start)),
+            (TX_STOP_POINT, supported(stop)),
+        ] {
+            self.set_station_variable(
+                TX_CTRLR,
+                variable,
+                AttributeEnumType::Actual,
+                format_tx_points(&points),
+            );
+            let key = Self::station_variable_key(TX_CTRLR, variable);
+            if let Some(entry) = self.variables.get_mut(&key) {
+                entry.constraint = Some(ValueConstraint::TxPointList);
+                entry.characteristics = Some(VariableCharacteristicsType {
+                    unit: None,
+                    data_type: DataEnumType::MemberList,
+                    min_limit: None,
+                    max_limit: None,
+                    values_list: Some(format_tx_points(&SUPPORTED_TX_POINTS)),
+                    supports_monitoring: true,
+                    custom_data: None,
+                });
+            }
+        }
+    }
+
+    /// The `TxStartPoint` list in force: `TxCtrlr.TxStartPoint`, parsed. Empty
+    /// when the variable is absent or holds no points.
+    pub fn tx_start_points(&self) -> Vec<TxStartStopPointEnumType> {
+        self.tx_points(TX_START_POINT)
+    }
+
+    /// The `TxStopPoint` list in force: `TxCtrlr.TxStopPoint`, parsed. Empty
+    /// when the variable is absent or holds no points.
+    pub fn tx_stop_points(&self) -> Vec<TxStartStopPointEnumType> {
+        self.tx_points(TX_STOP_POINT)
+    }
+
+    fn tx_points(&self, variable: &str) -> Vec<TxStartStopPointEnumType> {
+        self.variables
+            .get(&Self::station_variable_key(TX_CTRLR, variable))
+            .and_then(|entry| {
+                entry
+                    .attributes
+                    .iter()
+                    .find(|(attribute, _)| *attribute == AttributeEnumType::Actual)
+            })
+            .and_then(|(_, value)| parse_tx_points(value))
+            .unwrap_or_default()
+    }
+
+    /// The key of a station-wide (no instance, no EVSE) variable.
+    fn station_variable_key(component: &str, variable: &str) -> VariableKey {
+        VariableKey {
+            component: ComponentKey {
+                name: component.to_lowercase(),
+                instance: None,
+                evse_id: None,
+                connector_id: None,
+            },
+            name: variable.to_lowercase(),
+            instance: None,
+        }
     }
 
     /// Read one component-variable attribute.
@@ -503,8 +705,10 @@ impl V201DeviceModel {
     ///   exists but does not expose the requested attribute (a write updates an
     ///   existing attribute slot; it does not conjure a new characteristic —
     ///   symmetric with the read seam).
-    /// - [`SetVariableStatusEnumType::Rejected`] — the variable is read-only; the
-    ///   stored value is left unchanged.
+    /// - [`SetVariableStatusEnumType::Rejected`] — the variable is read-only, or
+    ///   the value is not of the variable's shape (a `TxCtrlr.TxStartPoint` /
+    ///   `TxStopPoint` list naming an unknown or unsupported member such as
+    ///   `DataSigned`); the stored value is left unchanged.
     /// - [`SetVariableStatusEnumType::RebootRequired`] — accepted and applied, but
     ///   a reboot is needed for the change to take full effect.
     /// - [`SetVariableStatusEnumType::Accepted`] — written and effective now.
@@ -530,7 +734,17 @@ impl V201DeviceModel {
             // Reject *before* mutating: a read-only variable keeps its value.
             return SetVariableStatusEnumType::Rejected;
         }
-        slot.1 = value.to_string();
+        // A constrained variable only takes a value of its shape; the stored
+        // value is the normalized form (trimmed, no duplicates), so a read
+        // returns what the charge point acts on.
+        let value = match entry.constraint {
+            None => value.to_string(),
+            Some(ValueConstraint::TxPointList) => match parse_tx_points(value) {
+                Some(points) => format_tx_points(&points),
+                None => return SetVariableStatusEnumType::Rejected,
+            },
+        };
+        slot.1 = value;
         if entry.policy.reboot_required {
             SetVariableStatusEnumType::RebootRequired
         } else {
@@ -562,9 +776,9 @@ impl V201DeviceModel {
     /// The result is **deterministically ordered** — sorted by component name /
     /// instance / EVSE then variable name / instance — so callers (and tests) see
     /// a stable report independent of the backing `HashMap`'s iteration order.
-    /// `variableCharacteristics` is left unset: the seed does not model typed
-    /// characteristics yet (a documented follow-up); the schema makes it
-    /// optional.
+    /// `variableCharacteristics` is set only for the variables whose type the
+    /// model declares (today the `TxCtrlr` start/stop point `MemberList`s); the
+    /// rest leave it unset, which the schema allows.
     pub fn report(&self, report_base: ReportBaseEnumType) -> Vec<ReportDataType> {
         // SummaryInventory: nothing noteworthy on a healthy, freshly-booted
         // simulator — an empty report the handler maps to EmptyResultSet.
@@ -706,7 +920,7 @@ impl V201DeviceModel {
             component: entry.component.clone(),
             variable: entry.variable.clone(),
             variable_attribute,
-            variable_characteristics: None,
+            variable_characteristics: entry.characteristics.clone(),
             custom_data: None,
         }
     }
@@ -1176,15 +1390,14 @@ impl V201DeviceModel {
     ///   tracks (the CSMS-installed set is a subset of `All`; `FactoryDefault`
     ///   selects the pre-configured subset — currently empty, but a well-defined
     ///   choice), so the station records the selection.
-    /// - [`HardWiredOnly`] → this is a **modeled seam**. The monitor store models
-    ///   only CSMS-installed monitors and has no hard-wired-monitor seam, so the
-    ///   station has no hard-wired set to activate. Rather than silently record a
-    ///   base it cannot honor (which would make [`active_monitoring_base`] claim
-    ///   `HardWiredOnly` is active while no hard-wired monitor exists), the
-    ///   station answers [`NotSupported`] and leaves the stored base
-    ///   **unchanged** — the same "a non-accept leaves state unchanged" shape as
-    ///   [`set_monitoring_level`]'s out-of-range rejection. When a real hard-wired
-    ///   seam lands, this arm records the base and returns `Accepted`.
+    /// - [`HardWiredOnly`] → the station has no hard-wired monitors (it models
+    ///   only CSMS-installed ones), so there is no hard-wired set to activate.
+    ///   Rather than record a base it cannot honor (which would make
+    ///   [`active_monitoring_base`] claim `HardWiredOnly` is active while no
+    ///   hard-wired monitor exists), the station answers [`NotSupported`] and
+    ///   leaves the stored base **unchanged** — the same "a non-accept leaves
+    ///   state unchanged" shape as [`set_monitoring_level`]'s out-of-range
+    ///   rejection.
     ///
     /// `base` is matched, never parsed or indexed, so no wire value can panic.
     ///
@@ -1204,7 +1417,7 @@ impl V201DeviceModel {
                 self.active_monitoring_base = base;
                 GenericDeviceModelStatusEnumType::Accepted
             }
-            // Modeled seam: no hard-wired monitors are modeled, so there is
+            // No hard-wired monitors exist on this station, so there is
             // nothing to activate. Report `NotSupported` and leave the stored
             // base unchanged rather than claim a base the station cannot honor.
             MonitorBaseEnumType::HardWiredOnly => GenericDeviceModelStatusEnumType::NotSupported,
@@ -2332,7 +2545,7 @@ mod tests {
     #[test]
     fn set_monitoring_base_hard_wired_only_is_not_supported_and_leaves_state_unchanged() {
         let mut model = V201DeviceModel::new();
-        // Seed a known-good base so we can prove the modeled `HardWiredOnly` seam
+        // Seed a known-good base so we can prove the `HardWiredOnly` refusal
         // does not clobber it.
         assert_eq!(
             model.set_monitoring_base(MonitorBaseEnumType::FactoryDefault),
@@ -2603,5 +2816,179 @@ mod tests {
         assert_eq!(parse_finite_f64("not-a-number"), None);
         assert_eq!(parse_finite_f64("NaN"), None);
         assert_eq!(parse_finite_f64("inf"), None);
+    }
+
+    // --- TxCtrlr.TxStartPoint / TxCtrlr.TxStopPoint ---
+
+    fn tx_value(model: &V201DeviceModel, name: &str) -> Option<String> {
+        let (status, value) = model.get(
+            &component(TX_CTRLR),
+            &variable(name),
+            AttributeEnumType::Actual,
+        );
+        assert_eq!(status, GetVariableStatusEnumType::Accepted);
+        value
+    }
+
+    fn set_tx(model: &mut V201DeviceModel, name: &str, value: &str) -> SetVariableStatusEnumType {
+        model.set(
+            &component(TX_CTRLR),
+            &variable(name),
+            AttributeEnumType::Actual,
+            value,
+        )
+    }
+
+    #[test]
+    fn tx_points_default_to_authorized_start_and_no_stop_point() {
+        let model = V201DeviceModel::with_standard_profile();
+        assert_eq!(
+            tx_value(&model, TX_START_POINT).as_deref(),
+            Some("Authorized")
+        );
+        assert_eq!(tx_value(&model, TX_STOP_POINT).as_deref(), Some(""));
+        assert_eq!(
+            model.tx_start_points(),
+            vec![TxStartStopPointEnumType::Authorized]
+        );
+        assert!(model.tx_stop_points().is_empty());
+    }
+
+    #[test]
+    fn seeding_tx_points_stores_comma_separated_wire_strings_without_duplicates() {
+        let mut model = V201DeviceModel::with_standard_profile();
+        model.seed_tx_points(
+            &[
+                TxStartStopPointEnumType::EVConnected,
+                TxStartStopPointEnumType::Authorized,
+                TxStartStopPointEnumType::EVConnected,
+            ],
+            &[
+                TxStartStopPointEnumType::PowerPathClosed,
+                TxStartStopPointEnumType::ParkingBayOccupancy,
+            ],
+        );
+        assert_eq!(
+            tx_value(&model, TX_START_POINT).as_deref(),
+            Some("EVConnected,Authorized")
+        );
+        assert_eq!(
+            tx_value(&model, TX_STOP_POINT).as_deref(),
+            Some("PowerPathClosed,ParkingBayOccupancy")
+        );
+        assert_eq!(
+            model.tx_stop_points(),
+            vec![
+                TxStartStopPointEnumType::PowerPathClosed,
+                TxStartStopPointEnumType::ParkingBayOccupancy,
+            ]
+        );
+    }
+
+    #[test]
+    fn set_accepts_a_tx_point_list_and_stores_it_normalized() {
+        let mut model = V201DeviceModel::with_standard_profile();
+        assert_eq!(
+            set_tx(
+                &mut model,
+                TX_STOP_POINT,
+                " EVConnected, Authorized ,EVConnected"
+            ),
+            SetVariableStatusEnumType::Accepted
+        );
+        assert_eq!(
+            tx_value(&model, TX_STOP_POINT).as_deref(),
+            Some("EVConnected,Authorized")
+        );
+        assert_eq!(
+            model.tx_stop_points(),
+            vec![
+                TxStartStopPointEnumType::EVConnected,
+                TxStartStopPointEnumType::Authorized,
+            ]
+        );
+
+        // The empty string is the empty list.
+        assert_eq!(
+            set_tx(&mut model, TX_STOP_POINT, ""),
+            SetVariableStatusEnumType::Accepted
+        );
+        assert!(model.tx_stop_points().is_empty());
+    }
+
+    #[test]
+    fn set_rejects_data_signed_unknown_and_malformed_tx_points_and_keeps_the_value() {
+        let mut model = V201DeviceModel::with_standard_profile();
+        for name in [TX_START_POINT, TX_STOP_POINT] {
+            let before = tx_value(&model, name);
+            for bad in [
+                "DataSigned",
+                "Authorized,DataSigned",
+                "Bogus",
+                "authorized",
+                "Authorized,,EVConnected",
+                "Authorized,",
+            ] {
+                assert_eq!(
+                    set_tx(&mut model, name, bad),
+                    SetVariableStatusEnumType::Rejected,
+                    "{name} = {bad:?}"
+                );
+                assert_eq!(tx_value(&model, name), before, "{name} = {bad:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn tx_points_are_reported_as_read_write_member_lists_naming_the_supported_members() {
+        let model = V201DeviceModel::with_standard_profile();
+        for base in [
+            ReportBaseEnumType::FullInventory,
+            ReportBaseEnumType::ConfigurationInventory,
+        ] {
+            let report = model.report(base);
+            for name in [TX_START_POINT, TX_STOP_POINT] {
+                let entry = find(&report, TX_CTRLR, name)
+                    .unwrap_or_else(|| panic!("{name} is in {base:?}"));
+                assert_eq!(
+                    entry.variable_attribute[0].mutability,
+                    Some(MutabilityEnumType::ReadWrite)
+                );
+                let characteristics = entry
+                    .variable_characteristics
+                    .as_ref()
+                    .expect("a MemberList reports its characteristics");
+                assert_eq!(characteristics.data_type, DataEnumType::MemberList);
+                // DataSigned is not offered: the station cannot model it.
+                assert_eq!(
+                    characteristics.values_list.as_deref(),
+                    Some(
+                        "Authorized,EnergyTransfer,EVConnected,ParkingBayOccupancy,PowerPathClosed"
+                    )
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_get_report_component_filter_selects_the_tx_points() {
+        let model = V201DeviceModel::with_standard_profile();
+        let filter = [component_variable(TX_CTRLR, None)];
+        let report = model.report_filtered(Some(&filter), None);
+        assert_eq!(report.len(), 2);
+        assert!(find(&report, TX_CTRLR, TX_START_POINT).is_some());
+        assert!(find(&report, TX_CTRLR, TX_STOP_POINT).is_some());
+    }
+
+    #[test]
+    fn unsupported_tx_point_finds_only_data_signed() {
+        assert_eq!(unsupported_tx_point(&SUPPORTED_TX_POINTS), None);
+        assert_eq!(
+            unsupported_tx_point(&[
+                TxStartStopPointEnumType::Authorized,
+                TxStartStopPointEnumType::DataSigned,
+            ]),
+            Some(TxStartStopPointEnumType::DataSigned)
+        );
     }
 }

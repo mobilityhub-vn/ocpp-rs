@@ -4,6 +4,7 @@ use thiserror::Error;
 
 /// Transport layer errors
 #[derive(Error, Debug, Clone)]
+#[non_exhaustive]
 pub enum TransportError {
     /// WebSocket connection error
     #[error("WebSocket connection error: {message}")]

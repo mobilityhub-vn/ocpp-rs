@@ -89,16 +89,17 @@ fn cp_config(addr: SocketAddr, id: &str) -> ChargePointConfig {
 /// `cp_config`, but with the opt-in diagnostics-upload fault injection toggled
 /// so a test can drive the `Uploading → UploadFailed` branch (Issue #83).
 fn cp_config_with_fault(addr: SocketAddr, id: &str, fail_upload: bool) -> ChargePointConfig {
-    ChargePointConfig {
-        charge_point_id: id.to_string(),
-        central_system_url: format!("ws://{addr}"),
-        connector_count: 1,
+    {
+        let mut cfg = ChargePointConfig::default();
+        cfg.charge_point_id = id.to_string();
+        cfg.central_system_url = format!("ws://{addr}");
+        cfg.connector_count = 1;
         // No background reconnect storm racing the assertions.
-        auto_reconnect: false,
+        cfg.auto_reconnect = false;
         // Keep the meter sampler quiet so it doesn't interleave with the asserts.
-        meter_values_interval: 3600,
-        diagnostics_upload_should_fail: fail_upload,
-        ..ChargePointConfig::default()
+        cfg.meter_values_interval = 3600;
+        cfg.diagnostics_upload_should_fail = fail_upload;
+        cfg
     }
 }
 

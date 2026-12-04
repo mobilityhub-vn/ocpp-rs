@@ -1,34 +1,32 @@
-//! Message serialization and deserialization utilities for OCPP messages
+//! Encode and decode OCPP-J frames with typed errors.
 //!
-//! This module provides utilities for converting OCPP messages between different
-//! formats and handling protocol-specific serialization requirements.
+//! [`Message`] itself serializes to and from the OCPP-J array form with
+//! `serde_json`. [`MessageSerializer`] adds what a transport needs around
+//! that: a per-version size limit, and decoding failures reported as
+//! [`OcppError`] values (`Json` for text that is not JSON, `InvalidMessageType`
+//! for an unknown MessageTypeId, `ProtocolViolation` for an unknown CALLERROR
+//! code) rather than as a `serde_json` error.
 
 use crate::OcppAction;
-use ocpp_types::{Message, OcppError, OcppResult, RawMessage};
+use ocpp_types::{Message, OcppError, OcppResult, OcppVersion, RawMessage};
 
 use serde_json::Value;
 use std::collections::HashMap;
 
-/// Serializer for OCPP messages with version-specific handling
+/// Encoder and decoder for OCPP-J frames, with a size limit per OCPP version.
 pub struct MessageSerializer {
-    /// Version-specific serialization rules
-    version_rules: HashMap<String, SerializationRules>,
+    version_rules: HashMap<OcppVersion, SerializationRules>,
 }
 
-/// Serialization rules for a specific OCPP version
-#[derive(Debug, Clone)]
+/// The limits [`MessageSerializer`] applies to one OCPP version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SerializationRules {
-    /// Whether to include null fields in serialization
-    pub include_null_fields: bool,
-    /// Whether to use strict field ordering
-    pub strict_field_ordering: bool,
-    /// Maximum message size in bytes
+    /// Maximum frame size in bytes, checked on encode and on decode.
     pub max_message_size: usize,
-    /// Date/time format to use
-    pub datetime_format: DateTimeFormat,
 }
 
-/// Date/time format options
+/// Date/time format options for [`format::format_timestamp`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DateTimeFormat {
     /// RFC 3339 format (ISO 8601)
@@ -37,68 +35,57 @@ pub enum DateTimeFormat {
     Custom(&'static str),
 }
 
+impl SerializationRules {
+    /// Rules with the given maximum frame size in bytes.
+    pub fn with_max_message_size(max_message_size: usize) -> Self {
+        Self { max_message_size }
+    }
+}
+
 impl Default for SerializationRules {
+    /// A 64 KiB frame limit.
     fn default() -> Self {
         Self {
-            include_null_fields: false,
-            strict_field_ordering: false,
-            max_message_size: 65536, // 64KB
-            datetime_format: DateTimeFormat::Rfc3339,
+            max_message_size: 65536,
         }
     }
 }
 
 impl MessageSerializer {
-    /// Create a new message serializer
+    /// A serializer with a 64 KiB frame limit for OCPP 1.6J and 128 KiB for
+    /// OCPP 2.0.1.
     pub fn new() -> Self {
-        let mut serializer = Self {
-            version_rules: HashMap::new(),
-        };
-
-        // Add default rules for OCPP 1.6J
-        serializer.version_rules.insert(
-            "1.6J".to_string(),
-            SerializationRules {
-                include_null_fields: false,
-                strict_field_ordering: false,
-                max_message_size: 65536,
-                datetime_format: DateTimeFormat::Rfc3339,
-            },
+        let mut version_rules = HashMap::new();
+        version_rules.insert(
+            OcppVersion::V16J,
+            SerializationRules::with_max_message_size(65536),
         );
-
-        // Add default rules for OCPP 2.0.1
-        serializer.version_rules.insert(
-            "2.0.1".to_string(),
-            SerializationRules {
-                include_null_fields: false,
-                strict_field_ordering: true,
-                max_message_size: 131072, // 128KB
-                datetime_format: DateTimeFormat::Rfc3339,
-            },
+        version_rules.insert(
+            OcppVersion::V201,
+            SerializationRules::with_max_message_size(131072),
         );
-
-        serializer
+        Self { version_rules }
     }
 
-    /// Add or update serialization rules for a version
-    pub fn add_version_rules(&mut self, version: String, rules: SerializationRules) {
+    /// Replace the rules for `version`.
+    pub fn set_version_rules(&mut self, version: OcppVersion, rules: SerializationRules) {
         self.version_rules.insert(version, rules);
     }
 
-    /// Serialize a message to JSON string
-    pub fn serialize_message(&self, message: &Message, version: &str) -> OcppResult<String> {
-        let default_rules = SerializationRules::default();
-        let rules = self.version_rules.get(version).unwrap_or(&default_rules);
+    /// The rules applied to `version`.
+    pub fn rules(&self, version: OcppVersion) -> SerializationRules {
+        self.version_rules
+            .get(&version)
+            .cloned()
+            .unwrap_or_default()
+    }
 
-        // Convert to raw message format first
-        let raw: RawMessage = message.clone().into();
-
-        // Serialize to JSON
-        let json_str = serde_json::to_string(&raw).map_err(|e| OcppError::Json {
+    /// Encode a frame as OCPP-J text, refusing one over the version's size limit.
+    pub fn serialize_message(&self, message: &Message, version: OcppVersion) -> OcppResult<String> {
+        let rules = self.rules(version);
+        let json_str = serde_json::to_string(message).map_err(|e| OcppError::Json {
             message: e.to_string(),
         })?;
-
-        // Check message size
         if json_str.len() > rules.max_message_size {
             return Err(OcppError::ValidationError {
                 message: format!(
@@ -108,16 +95,12 @@ impl MessageSerializer {
                 ),
             });
         }
-
         Ok(json_str)
     }
 
-    /// Deserialize a JSON string to a message
-    pub fn deserialize_message(&self, json_str: &str, version: &str) -> OcppResult<Message> {
-        let default_rules = SerializationRules::default();
-        let rules = self.version_rules.get(version).unwrap_or(&default_rules);
-
-        // Check message size
+    /// Decode OCPP-J text, refusing a frame over the version's size limit.
+    pub fn deserialize_message(&self, json_str: &str, version: OcppVersion) -> OcppResult<Message> {
+        let rules = self.rules(version);
         if json_str.len() > rules.max_message_size {
             return Err(OcppError::ValidationError {
                 message: format!(
@@ -127,39 +110,21 @@ impl MessageSerializer {
                 ),
             });
         }
-
-        // Parse JSON
         let raw: RawMessage = serde_json::from_str(json_str).map_err(|e| OcppError::Json {
             message: e.to_string(),
         })?;
-
-        // Convert to typed message
         raw.into_message()
     }
 
-    /// Serialize an action payload to JSON value
-    pub fn serialize_payload<T: OcppAction>(
-        &self,
-        payload: &T,
-        version: &str,
-    ) -> OcppResult<Value> {
-        let _default_rules = SerializationRules::default();
-        let _rules = self.version_rules.get(version).unwrap_or(&_default_rules);
-
+    /// Serialize an action payload to a JSON value.
+    pub fn serialize_payload<T: OcppAction>(&self, payload: &T) -> OcppResult<Value> {
         serde_json::to_value(payload).map_err(|e| OcppError::Json {
             message: e.to_string(),
         })
     }
 
-    /// Deserialize a JSON value to an action payload
-    pub fn deserialize_payload<T: OcppAction>(
-        &self,
-        value: &Value,
-        version: &str,
-    ) -> OcppResult<T> {
-        let _default_rules = SerializationRules::default();
-        let _rules = self.version_rules.get(version).unwrap_or(&_default_rules);
-
+    /// Deserialize an action payload from a JSON value.
+    pub fn deserialize_payload<T: OcppAction>(&self, value: &Value) -> OcppResult<T> {
         serde_json::from_value(value.clone()).map_err(|e| OcppError::Json {
             message: e.to_string(),
         })
@@ -221,10 +186,11 @@ pub mod format {
             });
         }
 
-        let msg_type = array[0].as_u64().unwrap_or(0) as u8;
-        if ![2, 3, 4].contains(&msg_type) {
+        // Compared as the full integer: a cast to `u8` would read 258 as 2.
+        let msg_type = array[0].as_u64();
+        if !matches!(msg_type, Some(2..=4)) {
             return Err(OcppError::ProtocolViolation {
-                message: format!("Invalid message type: {}", msg_type),
+                message: format!("Invalid message type: {}", array[0]),
             });
         }
 
@@ -237,10 +203,9 @@ pub mod format {
 
         // Validate based on message type
         match msg_type {
-            2 => validate_call_structure(array)?,
-            3 => validate_call_result_structure(array)?,
-            4 => validate_call_error_structure(array)?,
-            _ => unreachable!(),
+            Some(2) => validate_call_structure(array)?,
+            Some(3) => validate_call_result_structure(array)?,
+            _ => validate_call_error_structure(array)?,
         }
 
         Ok(())
@@ -319,61 +284,6 @@ pub mod format {
     }
 }
 
-/// Batch serialization utilities for handling multiple messages
-pub struct BatchSerializer {
-    serializer: MessageSerializer,
-}
-
-impl BatchSerializer {
-    /// Create a new batch serializer
-    pub fn new() -> Self {
-        Self {
-            serializer: MessageSerializer::new(),
-        }
-    }
-
-    /// Serialize multiple messages to a JSON array
-    pub fn serialize_batch(&self, messages: &[Message], version: &str) -> OcppResult<String> {
-        let mut serialized_messages = Vec::new();
-
-        for message in messages {
-            let serialized = self.serializer.serialize_message(message, version)?;
-            let parsed: Value = serde_json::from_str(&serialized).map_err(|e| OcppError::Json {
-                message: e.to_string(),
-            })?;
-            serialized_messages.push(parsed);
-        }
-
-        serde_json::to_string(&serialized_messages).map_err(|e| OcppError::Json {
-            message: e.to_string(),
-        })
-    }
-
-    /// Deserialize a JSON array to multiple messages
-    pub fn deserialize_batch(&self, json_str: &str, version: &str) -> OcppResult<Vec<Message>> {
-        let array: Vec<Value> = serde_json::from_str(json_str).map_err(|e| OcppError::Json {
-            message: e.to_string(),
-        })?;
-
-        let mut messages = Vec::new();
-        for value in array {
-            let json_str = serde_json::to_string(&value).map_err(|e| OcppError::Json {
-                message: e.to_string(),
-            })?;
-            let message = self.serializer.deserialize_message(&json_str, version)?;
-            messages.push(message);
-        }
-
-        Ok(messages)
-    }
-}
-
-impl Default for BatchSerializer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 /// Pretty printing utilities for debugging
 pub mod pretty {
     use super::*;
@@ -401,6 +311,7 @@ pub mod pretty {
                     error.unique_id, error.error_code, error.error_description
                 )
             }
+            other => other.to_string(),
         }
     }
 }
@@ -414,8 +325,8 @@ mod tests {
     #[test]
     fn test_message_serializer_creation() {
         let serializer = MessageSerializer::new();
-        assert!(serializer.version_rules.contains_key("1.6J"));
-        assert!(serializer.version_rules.contains_key("2.0.1"));
+        assert_eq!(serializer.rules(OcppVersion::V16J).max_message_size, 65536);
+        assert_eq!(serializer.rules(OcppVersion::V201).max_message_size, 131072);
     }
 
     #[test]
@@ -424,7 +335,9 @@ mod tests {
         let call = CallMessage::new("Heartbeat".to_string(), json!({})).unwrap();
         let message = Message::Call(call);
 
-        let serialized = serializer.serialize_message(&message, "1.6J").unwrap();
+        let serialized = serializer
+            .serialize_message(&message, OcppVersion::V16J)
+            .unwrap();
         assert!(serialized.contains("Heartbeat"));
         assert!(serialized.starts_with('['));
         assert!(serialized.ends_with(']'));
@@ -440,7 +353,9 @@ mod tests {
         .unwrap();
         let message = Message::CallResult(result);
 
-        let serialized = serializer.serialize_message(&message, "1.6J").unwrap();
+        let serialized = serializer
+            .serialize_message(&message, OcppVersion::V16J)
+            .unwrap();
         assert!(serialized.contains("test-id"));
         assert!(serialized.contains("currentTime"));
     }
@@ -456,7 +371,9 @@ mod tests {
         );
         let message = Message::CallError(error);
 
-        let serialized = serializer.serialize_message(&message, "1.6J").unwrap();
+        let serialized = serializer
+            .serialize_message(&message, OcppVersion::V16J)
+            .unwrap();
         assert!(serialized.contains("test-id"));
         assert!(serialized.contains("InternalError"));
         assert!(serialized.contains("Test error"));
@@ -467,7 +384,9 @@ mod tests {
         let serializer = MessageSerializer::new();
         let json_str = r#"[2, "test-id", "Heartbeat", {}]"#;
 
-        let message = serializer.deserialize_message(json_str, "1.6J").unwrap();
+        let message = serializer
+            .deserialize_message(json_str, OcppVersion::V16J)
+            .unwrap();
 
         match message {
             Message::Call(call) => {
@@ -480,13 +399,10 @@ mod tests {
 
     #[test]
     fn test_message_size_validation() {
-        let rules = SerializationRules {
-            max_message_size: 10, // Very small limit for testing
-            ..SerializationRules::default()
-        };
+        let rules = SerializationRules::with_max_message_size(10);
 
         let mut serializer = MessageSerializer::new();
-        serializer.add_version_rules("test".to_string(), rules);
+        serializer.set_version_rules(OcppVersion::V201, rules);
 
         let call = CallMessage::new(
             "VeryLongActionNameThatExceedsLimit".to_string(),
@@ -495,29 +411,12 @@ mod tests {
         .unwrap();
         let message = Message::Call(call);
 
-        let result = serializer.serialize_message(&message, "test");
+        let result = serializer.serialize_message(&message, OcppVersion::V201);
         assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_batch_serialization() {
-        let batch_serializer = BatchSerializer::new();
-
-        let messages = vec![
-            Message::Call(CallMessage::new("Action1".to_string(), json!({})).unwrap()),
-            Message::Call(CallMessage::new("Action2".to_string(), json!({})).unwrap()),
-        ];
-
-        let serialized = batch_serializer.serialize_batch(&messages, "1.6J").unwrap();
-        assert!(serialized.starts_with('['));
-        assert!(serialized.ends_with(']'));
-        assert!(serialized.contains("Action1"));
-        assert!(serialized.contains("Action2"));
-
-        let deserialized = batch_serializer
-            .deserialize_batch(&serialized, "1.6J")
-            .unwrap();
-        assert_eq!(deserialized.len(), 2);
+        // The other version keeps its own limit.
+        assert!(serializer
+            .serialize_message(&message, OcppVersion::V16J)
+            .is_ok());
     }
 
     #[test]
@@ -545,6 +444,13 @@ mod tests {
         // Invalid: wrong message type
         let invalid_msg_type = json!([1, "test-id", "Action", {}]);
         assert!(format::validate_json_structure(&invalid_msg_type).is_err());
+
+        // Invalid: a type id that only truncates to 2 (258 = 0x102), and a
+        // non-integer one
+        let truncated_msg_type = json!([258, "test-id", "Action", {}]);
+        assert!(format::validate_json_structure(&truncated_msg_type).is_err());
+        let fractional_msg_type = json!([2.5, "test-id", "Action", {}]);
+        assert!(format::validate_json_structure(&fractional_msg_type).is_err());
 
         // Invalid: unique ID not string
         let invalid_id = json!([2, 123, "Action", {}]);

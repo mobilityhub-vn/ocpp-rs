@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 use jsonschema::error::ValidationErrorKind;
-use ocpp_types::{OcppError, OcppResult, SchemaKeyword};
+use ocpp_types::{OcppError, OcppResult, OcppVersion, SchemaKeyword};
 use serde_json::Value;
 
 /// (schema-name, embedded JSON text) pairs for all 78 OCPP 1.6J schemas.
@@ -843,11 +843,10 @@ static SCHEMA_TEXTS_V201: &[(&str, &str)] = &[
 pub struct SchemaValidator {
     /// action-name → parsed JSON Schema value
     schemas: HashMap<String, Value>,
-    /// OCPP version label (`"1.6"` / `"2.0.1"`) this validator's bundled schema
-    /// set targets. Supplies the version context the reference threads into
+    /// The OCPP version this validator's bundled schema set targets. Supplies the version context the reference threads into
     /// `_raise_key_error` for the unrouted-action `NotSupported` cause
     /// (`f"{action} not supported by OCPP{version}."`).
-    ocpp_version: &'static str,
+    ocpp_version: OcppVersion,
 }
 
 impl SchemaValidator {
@@ -866,7 +865,7 @@ impl SchemaValidator {
         }
         Self {
             schemas,
-            ocpp_version: "1.6",
+            ocpp_version: OcppVersion::V16J,
         }
     }
 
@@ -874,9 +873,9 @@ impl SchemaValidator {
     ///
     /// 2.0.1 schemas are JSON Schema draft-06; `run_validation` detects
     /// the draft per-schema, so a `v201()` validator and a [`Self::v16j()`]
-    /// validator can coexist without interfering. Currently carries the
-    /// `BootNotification`, `Heartbeat`, `StatusNotification`, and
-    /// `GetVariables` schemas (M7); grows as more messages land.
+    /// validator can coexist without interfering. Carries the request and
+    /// response schema of every 2.0.1 message (the FINAL schemas bundled under
+    /// `schemas/v201`).
     pub fn v201() -> Self {
         let mut schemas = HashMap::with_capacity(SCHEMA_TEXTS_V201.len());
         for (name, text) in SCHEMA_TEXTS_V201 {
@@ -886,19 +885,30 @@ impl SchemaValidator {
         }
         Self {
             schemas,
-            ocpp_version: "2.0.1",
+            ocpp_version: OcppVersion::V201,
         }
     }
 
-    /// The OCPP version label (`"1.6"` / `"2.0.1"`) this validator's bundled
-    /// schema set targets.
+    /// Build the validator for `version`: [`v16j`](Self::v16j) or
+    /// [`v201`](Self::v201). `None` for a version whose schemas this release
+    /// does not bundle.
+    pub fn for_version(version: OcppVersion) -> Option<Self> {
+        match version {
+            OcppVersion::V16J => Some(Self::v16j()),
+            OcppVersion::V201 => Some(Self::v201()),
+            _ => None,
+        }
+    }
+
+    /// The OCPP version this validator's bundled schema set targets (its
+    /// `Display` is the label `1.6` / `2.0.1`).
     ///
     /// This is the version context the reference threads into `_raise_key_error`
     /// ([`ocpp/charge_point.py`](https://github.com/mobilityhouse/ocpp/blob/master/ocpp/charge_point.py))
     /// to build the unrouted-action `NotSupported` cause
     /// (`f"{action} not supported by OCPP{version}."`); the CALLERROR builder
     /// reads it via [`ActionDispatcher::ocpp_version`](crate::ActionDispatcher::ocpp_version).
-    pub fn ocpp_version(&self) -> &'static str {
+    pub fn ocpp_version(&self) -> OcppVersion {
         self.ocpp_version
     }
 
@@ -1037,7 +1047,7 @@ fn keyword_priority(keyword: SchemaKeyword) -> u8 {
         SchemaKeyword::MaxLength => 3,
         SchemaKeyword::AdditionalProperties => 2,
         SchemaKeyword::Required => 1,
-        SchemaKeyword::Other => 0,
+        _ => 0,
     }
 }
 

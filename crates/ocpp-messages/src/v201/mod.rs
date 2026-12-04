@@ -7,11 +7,9 @@
 //! [`OcppResponse`](crate::OcppResponse) so it slots into the same framing and
 //! dispatch machinery.
 //!
-//! This is the foundation for **M7 — OCPP 2.0.1** and currently covers the core
-//! lifecycle messages `BootNotification`, `Heartbeat`, `StatusNotification`,
-//! `Authorize`, the `GetVariables`/`SetVariables` device-model read/write pair,
-//! `TransactionEvent`, the standalone `MeterValues` push, the `Reset` remote
-//! command, and the `RequestStartTransaction` remote-start command.
+//! Covers every OCPP 2.0.1 message: all 64 CALLs and their CALLRESULTs (M7),
+//! each validated against its FINAL JSON schema by
+//! [`SchemaValidator::v201`](crate::SchemaValidator::v201).
 //!
 //! ## Layout
 //!

@@ -3,12 +3,13 @@
 use crate::{
     error::{TransportError, TransportResult},
     pending::PendingCallMap,
-    ConnectionInfo, ConnectionState, MessageHandler, TransportConfig, TransportEvent,
+    ConnectionInfo, ConnectionState, MessageContext, MessageHandler, TransportConfig,
+    TransportEvent,
 };
 use axum::{
     extract::{
         ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
-        Path, State,
+        ConnectInfo, Path, State,
     },
     http::{HeaderMap, StatusCode},
     response::Response,
@@ -35,10 +36,12 @@ use ocpp_types::v16j::{
     ResetType, TriggerMessageStatus, UnlockStatus, UpdateStatus, UpdateType,
 };
 use ocpp_types::{
-    recover_inbound_call_error, CallErrorCode, DateTime, OcppError, OcppResult, SchemaKeyword, Utc,
+    recover_inbound_call_error, CallErrorCode, DateTime, OcppError, OcppResult, OcppVersion,
+    SchemaKeyword, Utc,
 };
-use std::{net::SocketAddr, sync::Arc};
+use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 use tokio::{sync::mpsc, task::JoinHandle};
+use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
@@ -63,11 +66,19 @@ struct CpHandle {
     outbound: mpsc::UnboundedSender<WsMessage>,
     /// In-flight CALL correlation map for CALLs the *server* initiated to this CP.
     pending: Arc<PendingCallMap>,
+    /// The OCPP version negotiated for this session, when it is one this
+    /// library speaks. Selects the validator [`OcppServer::call`] applies.
+    ocpp_version: Option<OcppVersion>,
 }
 
 /// State shared across all per-CP axum handler invocations.
 struct ServerState {
     connections: Arc<DashMap<Uuid, ConnectionInfo>>,
+    /// Close signal of each running session, keyed by `connection_id`. Keyed by
+    /// connection, not by charge point, so a reconnect that overwrites the
+    /// routing handle cannot hide the old session from
+    /// [`OcppServer::cleanup_idle_connections`].
+    session_close: Arc<DashMap<Uuid, CancellationToken>>,
     /// Routing handles keyed by charge-point id, used by [`OcppServer::call`].
     cp_handles: Arc<DashMap<String, CpHandle>>,
     event_tx: mpsc::UnboundedSender<TransportEvent>,
@@ -81,6 +92,7 @@ struct ServerState {
 pub struct OcppServer {
     config: TransportConfig,
     connections: Arc<DashMap<Uuid, ConnectionInfo>>,
+    session_close: Arc<DashMap<Uuid, CancellationToken>>,
     cp_handles: Arc<DashMap<String, CpHandle>>,
     event_tx: mpsc::UnboundedSender<TransportEvent>,
     state: ConnectionState,
@@ -93,7 +105,7 @@ pub struct OcppServer {
     /// [`ChargePoint::call`](../../ocpp_cp/struct.ChargePoint.html) and the
     /// reference's side-agnostic `charge_point.py::call`. `None` (the default)
     /// is the analog of the reference's `skip_schema_validation=True`.
-    validator: Option<Arc<SchemaValidator>>,
+    validators: HashMap<OcppVersion, Arc<SchemaValidator>>,
 }
 
 impl OcppServer {
@@ -108,13 +120,14 @@ impl OcppServer {
         let server = Self {
             config,
             connections: Arc::new(DashMap::new()),
+            session_close: Arc::new(DashMap::new()),
             cp_handles: Arc::new(DashMap::new()),
             event_tx,
             state: ConnectionState::Closed,
             message_handler,
             serve_handle: None,
             local_addr: None,
-            validator: None,
+            validators: HashMap::new(),
         };
         (server, event_rx)
     }
@@ -126,9 +139,13 @@ impl OcppServer {
     ///
     /// Opt-in (rather than a hard-wired `v16j()` default) because
     /// [`call`](Self::call) is version-generic: the caller supplies the
-    /// validator matching the OCPP version they speak — e.g.
-    /// `SchemaValidator::v16j()` for 1.6J or `SchemaValidator::v201()` for
-    /// 2.0.1. An unknown action for the attached validator surfaces as
+    /// validator for each OCPP version the server speaks —
+    /// `SchemaValidator::v16j()` for 1.6J, `SchemaValidator::v201()` for 2.0.1,
+    /// or one of each for a listener that serves both. A validator is kept per
+    /// version (attaching a second one for the same version replaces the
+    /// first), and `call` applies the one matching the version negotiated with
+    /// the addressed station; a station whose version has no validator is not
+    /// validated. An unknown action for that version surfaces as
     /// [`OcppError::NotSupported`] (same as the CP side).
     ///
     /// ```ignore
@@ -137,8 +154,20 @@ impl OcppServer {
     /// ```
     #[must_use]
     pub fn with_validator(mut self, validator: Arc<SchemaValidator>) -> Self {
-        self.validator = Some(validator);
+        self.validators.insert(validator.ocpp_version(), validator);
         self
+    }
+
+    /// The validator for a session of `version`. With no version known (the
+    /// station is not connected), the only attached validator, if there is
+    /// exactly one, so a single-version server still validates before it
+    /// reports `CpNotConnected`.
+    fn validator_for(&self, version: Option<OcppVersion>) -> Option<Arc<SchemaValidator>> {
+        match version {
+            Some(version) => self.validators.get(&version).cloned(),
+            None if self.validators.len() == 1 => self.validators.values().next().cloned(),
+            None => None,
+        }
     }
 
     /// Bind to `bind_addr` and start accepting WebSocket connections.
@@ -158,6 +187,7 @@ impl OcppServer {
 
         let shared = Arc::new(ServerState {
             connections: Arc::clone(&self.connections),
+            session_close: Arc::clone(&self.session_close),
             cp_handles: Arc::clone(&self.cp_handles),
             event_tx: self.event_tx.clone(),
             config: self.config.clone(),
@@ -173,6 +203,7 @@ impl OcppServer {
         info!("OCPP server listening on {}", local_addr);
 
         let handle = tokio::spawn(async move {
+            let app = app.into_make_service_with_connect_info::<SocketAddr>();
             if let Err(e) = axum::serve(listener, app).await {
                 error!("OCPP server error: {}", e);
             }
@@ -278,22 +309,25 @@ impl OcppServer {
         //    validator, whose absence is the analog of the reference's
         //    `skip_schema_validation=True`. Ordering it before the connection
         //    check means a schema-invalid request surfaces as `SchemaViolation`
-        //    regardless of link state, matching the reference's
-        //    validate-before-`_send` ordering.
+        //    whether or not the station is connected, matching the reference's
+        //    validate-before-`_send` ordering, as long as the validator to use
+        //    is known: it is the one for the station's negotiated version, so
+        //    the routing handle is looked up first (without failing yet). On a
+        //    server with validators for both versions, a station that is not
+        //    connected has no version, and the call fails with `CpNotConnected`.
         let payload = serde_json::to_value(&request).map_err(OcppError::from)?;
-        if let Some(validator) = &self.validator {
+        // Clone the handle out so no DashMap guard is held across the awaits
+        // below (which could deadlock writers).
+        let handle = self.cp_handles.get(cp_id).map(|h| h.clone());
+        let validator = self.validator_for(handle.as_ref().and_then(|h| h.ocpp_version));
+        if let Some(validator) = &validator {
             validator.validate_call(Req::ACTION_NAME, &payload)?;
         }
 
-        // 1. Resolve the routing handle. Clone it out so we don't hold a DashMap
-        //    guard across the await points below (which could deadlock writers).
-        let handle = self
-            .cp_handles
-            .get(cp_id)
-            .map(|h| h.clone())
-            .ok_or_else(|| OcppError::CpNotConnected {
-                cp_id: cp_id.to_string(),
-            })?;
+        // 1. The routing handle must exist: the station is connected.
+        let handle = handle.ok_or_else(|| OcppError::CpNotConnected {
+            cp_id: cp_id.to_string(),
+        })?;
 
         let unique_id = Uuid::new_v4().to_string();
 
@@ -357,11 +391,34 @@ impl OcppServer {
         // under the schema's `additionalProperties: false` (serde ignores
         // unknown fields) — is rejected explicitly rather than silently
         // accepted.
-        if let Some(validator) = &self.validator {
+        if let Some(validator) = &validator {
             validator.validate_call_result(Req::ACTION_NAME, &payload)?;
         }
 
         serde_json::from_value::<Req::Response>(payload).map_err(OcppError::from)
+    }
+
+    /// [`call`](Self::call) for the OCPP 1.6J command helpers below: a station
+    /// known to speak 2.0.1 is refused with [`OcppError::NotSupported`] before
+    /// anything is sent, as 2.0.1 renamed or reshaped these commands. Send a
+    /// 2.0.1 station its commands with `call` and the
+    /// [`ocpp_messages::v201`] request types.
+    async fn call_v16j<Req: OcppAction>(
+        &self,
+        cp_id: &str,
+        request: Req,
+    ) -> OcppResult<Req::Response> {
+        let version = self.cp_handles.get(cp_id).and_then(|h| h.ocpp_version);
+        if let Some(version) = version.filter(|v| *v != OcppVersion::V16J) {
+            return Err(OcppError::NotSupported {
+                feature: format!(
+                    "{} is an OCPP 1.6J command and '{cp_id}' speaks OCPP {version}; \
+                     send it the {version} request with OcppServer::call",
+                    Req::ACTION_NAME
+                ),
+            });
+        }
+        self.call(cp_id, request).await
     }
 
     /// Send a `Reset` command (Soft or Hard) to a connected charge point and
@@ -377,7 +434,7 @@ impl OcppServer {
     /// Hard) then runs CP-side. Surfaces the same errors as [`call`](Self::call)
     /// (e.g. [`OcppError::CpNotConnected`], [`OcppError::Timeout`]).
     pub async fn reset(&self, cp_id: &str, reset_type: ResetType) -> OcppResult<ResetStatus> {
-        let response = self.call(cp_id, ResetRequest { reset_type }).await?;
+        let response = self.call_v16j(cp_id, ResetRequest { reset_type }).await?;
         Ok(response.status)
     }
 
@@ -399,7 +456,7 @@ impl OcppServer {
         connector_id: Option<u32>,
     ) -> OcppResult<RemoteStartStopStatus> {
         let resp = self
-            .call(
+            .call_v16j(
                 cp_id,
                 RemoteStartTransactionRequest {
                     connector_id,
@@ -426,7 +483,7 @@ impl OcppServer {
         transaction_id: i32,
     ) -> OcppResult<RemoteStartStopStatus> {
         let resp = self
-            .call(cp_id, RemoteStopTransactionRequest { transaction_id })
+            .call_v16j(cp_id, RemoteStopTransactionRequest { transaction_id })
             .await?;
         Ok(resp.status)
     }
@@ -449,7 +506,7 @@ impl OcppServer {
         connector_id: u32,
     ) -> OcppResult<UnlockStatus> {
         let resp = self
-            .call(cp_id, UnlockConnectorRequest { connector_id })
+            .call_v16j(cp_id, UnlockConnectorRequest { connector_id })
             .await?;
         Ok(resp.status)
     }
@@ -474,7 +531,7 @@ impl OcppServer {
         cp_id: &str,
         keys: Option<Vec<String>>,
     ) -> OcppResult<GetConfigurationResponse> {
-        self.call(cp_id, GetConfigurationRequest { key: keys })
+        self.call_v16j(cp_id, GetConfigurationRequest { key: keys })
             .await
     }
 
@@ -493,7 +550,7 @@ impl OcppServer {
         value: impl Into<String>,
     ) -> OcppResult<ConfigurationStatus> {
         let resp = self
-            .call(
+            .call_v16j(
                 cp_id,
                 ChangeConfigurationRequest {
                     key: key.into(),
@@ -525,7 +582,7 @@ impl OcppServer {
         connector_id: Option<i32>,
     ) -> OcppResult<TriggerMessageStatus> {
         let resp = self
-            .call(
+            .call_v16j(
                 cp_id,
                 TriggerMessageRequest {
                     requested_message,
@@ -549,7 +606,7 @@ impl OcppServer {
     /// Errors propagate from [`call`](Self::call) (e.g.
     /// [`OcppError::CpNotConnected`], [`OcppError::Timeout`]).
     pub async fn clear_cache(&self, cp_id: &str) -> OcppResult<ClearCacheStatus> {
-        let resp = self.call(cp_id, ClearCacheRequest {}).await?;
+        let resp = self.call_v16j(cp_id, ClearCacheRequest {}).await?;
         Ok(resp.status)
     }
 
@@ -566,7 +623,7 @@ impl OcppServer {
     /// the `listVersion` of the last accepted [`send_local_list`](Self::send_local_list).
     /// Errors propagate from [`call`](Self::call).
     pub async fn get_local_list_version(&self, cp_id: &str) -> OcppResult<i32> {
-        let resp = self.call(cp_id, GetLocalListVersionRequest {}).await?;
+        let resp = self.call_v16j(cp_id, GetLocalListVersionRequest {}).await?;
         Ok(resp.list_version)
     }
 
@@ -592,7 +649,7 @@ impl OcppServer {
         local_authorization_list: Vec<AuthorizationData>,
     ) -> OcppResult<UpdateStatus> {
         let resp = self
-            .call(
+            .call_v16j(
                 cp_id,
                 SendLocalListRequest {
                     list_version,
@@ -628,7 +685,7 @@ impl OcppServer {
         parent_id_tag: Option<String>,
     ) -> OcppResult<ReservationStatus> {
         let resp = self
-            .call(
+            .call_v16j(
                 cp_id,
                 ReserveNowRequest {
                     connector_id,
@@ -655,7 +712,7 @@ impl OcppServer {
         reservation_id: i32,
     ) -> OcppResult<CancelReservationStatus> {
         let resp = self
-            .call(cp_id, CancelReservationRequest { reservation_id })
+            .call_v16j(cp_id, CancelReservationRequest { reservation_id })
             .await?;
         Ok(resp.status)
     }
@@ -679,7 +736,7 @@ impl OcppServer {
         cs_charging_profiles: ChargingProfile,
     ) -> OcppResult<ChargingProfileStatus> {
         let resp = self
-            .call(
+            .call_v16j(
                 cp_id,
                 SetChargingProfileRequest {
                     connector_id,
@@ -707,7 +764,7 @@ impl OcppServer {
         stack_level: Option<i32>,
     ) -> OcppResult<ClearChargingProfileStatus> {
         let resp = self
-            .call(
+            .call_v16j(
                 cp_id,
                 ClearChargingProfileRequest {
                     id,
@@ -738,7 +795,7 @@ impl OcppServer {
         duration: i32,
         charging_rate_unit: Option<ChargingRateUnitType>,
     ) -> OcppResult<GetCompositeScheduleResponse> {
-        self.call(
+        self.call_v16j(
             cp_id,
             GetCompositeScheduleRequest {
                 connector_id,
@@ -774,7 +831,7 @@ impl OcppServer {
         start_time: Option<DateTime<Utc>>,
         stop_time: Option<DateTime<Utc>>,
     ) -> OcppResult<GetDiagnosticsResponse> {
-        self.call(
+        self.call_v16j(
             cp_id,
             GetDiagnosticsRequest {
                 location: location.into(),
@@ -811,7 +868,7 @@ impl OcppServer {
         retries: Option<i32>,
         retry_interval: Option<i32>,
     ) -> OcppResult<UpdateFirmwareResponse> {
-        self.call(
+        self.call_v16j(
             cp_id,
             UpdateFirmwareRequest {
                 location: location.into(),
@@ -823,7 +880,25 @@ impl OcppServer {
         .await
     }
 
-    /// Evict connections that have been idle for more than 2× the keep-alive interval.
+    /// Close connections from which no frame has arrived for more than 2× the
+    /// keep-alive interval ([`TransportConfig::keep_alive_interval`]).
+    ///
+    /// The server does not call this itself; a host that wants idle eviction
+    /// calls it periodically. Every inbound frame (text, ping, pong or binary)
+    /// refreshes a connection's [`last_activity`](crate::ConnectionInfo::last_activity),
+    /// so set `keep_alive_interval` to at least half the heartbeat interval the
+    /// CSMS hands out in `BootNotification`, or a quiet but healthy station is
+    /// closed between two heartbeats. Idleness is measured on the wall clock
+    /// (`last_activity` is a UTC timestamp), so a large forward clock step makes
+    /// every connection look idle at once.
+    ///
+    /// Each idle session is told to close and does so at once, even with a
+    /// CSMS-initiated call in flight: its socket is closed, its in-flight
+    /// [`call`](Self::call)s fail, and it emits exactly one
+    /// [`TransportEvent::Disconnected`] with reason `"Idle timeout"`. The close
+    /// runs on the session's own task, so it may finish just after this
+    /// returns. Returns the number of sessions told to close by this call; a
+    /// session already closing is not counted again.
     pub async fn cleanup_idle_connections(&self) -> TransportResult<usize> {
         let timeout = self.config.keep_alive_interval * 2;
         let idle: Vec<Uuid> = self
@@ -832,19 +907,37 @@ impl OcppServer {
             .filter_map(|e| e.is_idle(timeout).then_some(*e.key()))
             .collect();
 
+        let mut closed = 0;
         for id in &idle {
-            self.connections.remove(id);
-            let _ = self.event_tx.send(TransportEvent::Disconnected {
-                connection_id: *id,
-                reason: "Idle timeout".to_string(),
-            });
+            let close = self.session_close.get(id).map(|t| t.clone());
+            match close {
+                Some(token) => {
+                    if !token.is_cancelled() {
+                        token.cancel();
+                        closed += 1;
+                    }
+                }
+                // No running session (its task ended without tearing down):
+                // drop the stale entry. The session teardown removes its
+                // connection entry before its close signal, so an entry seen
+                // here without a signal has no teardown left to report it, and
+                // only a successful remove reports it.
+                None => {
+                    if self.connections.remove(id).is_some() {
+                        let _ = self.event_tx.send(TransportEvent::Disconnected {
+                            connection_id: *id,
+                            reason: "Idle timeout".to_string(),
+                        });
+                        closed += 1;
+                    }
+                }
+            }
         }
 
-        let removed = idle.len();
-        if removed > 0 {
-            info!("Cleaned up {} idle connections", removed);
+        if closed > 0 {
+            info!("Closing {} idle connections", closed);
         }
-        Ok(removed)
+        Ok(closed)
     }
 
     /// Basic server statistics.
@@ -862,6 +955,7 @@ async fn ws_handler(
     ws: WebSocketUpgrade,
     Path(charge_point_id): Path<String>,
     State(state): State<Arc<ServerState>>,
+    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
     // The connect path is an attacker-influenceable trust boundary: whatever we
@@ -903,9 +997,15 @@ async fn ws_handler(
         return Err(StatusCode::BAD_REQUEST);
     };
 
+    let peer_addr = peer.map_or_else(
+        || "unknown".to_string(),
+        |ConnectInfo(addr)| addr.to_string(),
+    );
     Ok(ws
         .protocols([sub_protocol.clone()])
-        .on_upgrade(move |socket| handle_cp_socket(socket, charge_point_id, sub_protocol, state)))
+        .on_upgrade(move |socket| {
+            handle_cp_socket(socket, charge_point_id, sub_protocol, peer_addr, state)
+        }))
 }
 
 /// Choose the WebSocket subprotocol to answer an incoming CSMS handshake with.
@@ -939,23 +1039,80 @@ fn negotiate_subprotocol(header: Option<&str>, supported: &[String]) -> Option<S
         .cloned()
 }
 
-/// Classify an incoming text frame into a typed [`Message`].
+/// Decode an incoming OCPP-J text frame into a typed [`Message`].
 ///
-/// The wire enum is `#[serde(untagged)]` and — because `MessageType` serialises
-/// as an UPPERCASE string and `CallMessage` accepts any type tag — a CALLERROR
-/// `["CALLERROR", id, code, desc, details]` would otherwise be mis-decoded as a
-/// CALL. We disambiguate on the message-type discriminator (field `"0"`) so a
-/// CP's CALLERROR response is correctly routed to the pending-call map instead
-/// of being dispatched as an inbound request.
+/// [`Message`]'s decode dispatches on the MessageTypeId, so a CP's CALLERROR
+/// response is routed to the pending-call map and never dispatched as an
+/// inbound request.
 fn classify_frame(text: &str) -> Option<Message> {
+    serde_json::from_str(text).ok()
+}
+
+/// The MessageId of a CALLRESULT that failed to decode (`[3, "<id>", ...]` of
+/// the wrong length), so the call waiting for it fails at once with
+/// [`OcppError::ProtocolViolation`] instead of at its timeout. `None` for any
+/// other text.
+pub(crate) fn malformed_call_result(text: &str) -> Option<(String, OcppError)> {
     let value: serde_json::Value = serde_json::from_str(text).ok()?;
-    match value.get("0").and_then(|t| t.as_str()) {
-        Some("CALLERROR") => serde_json::from_value(value).ok().map(Message::CallError),
-        Some("CALLRESULT") => serde_json::from_value(value).ok().map(Message::CallResult),
-        Some("CALL") => serde_json::from_value(value).ok().map(Message::Call),
-        // Unknown/absent discriminator: fall back to best-effort untagged decode.
-        _ => serde_json::from_str(text).ok(),
+    let elements = value.as_array()?;
+    if elements.first()?.as_u64()? != u64::from(u8::from(ocpp_types::MessageType::CallResult)) {
+        return None;
     }
+    let unique_id = elements.get(1)?.as_str()?.to_string();
+    let error = OcppError::ProtocolViolation {
+        message: format!(
+            "malformed CALLRESULT for '{unique_id}': expected 3 elements, got {}",
+            elements.len()
+        ),
+    };
+    Some((unique_id, error))
+}
+
+/// The CALLERROR that answers an inbound frame which did not decode, when the
+/// frame still carries a readable MessageId to answer to.
+///
+/// | Frame | OCPP 2.0.1 | OCPP 1.6J |
+/// |---|---|---|
+/// | unknown MessageTypeId | `MessageTypeNotSupported` | `GenericError` |
+/// | a CALL (MessageTypeId 2) of the wrong shape | `RpcFrameworkError` | `FormationViolation` |
+///
+/// 2.0.1 names both codes (part 4, section 4.3); 1.6J has neither, so its
+/// closest codes are used. A malformed CALLRESULT or CALLERROR is never
+/// answered: answering a response would start an exchange of errors between
+/// the two sides. Text that is not a JSON array with a string MessageId gets
+/// no answer either, as there is nothing to correlate it with.
+pub(crate) fn reply_to_undecodable_frame(
+    text: &str,
+    ocpp_version: Option<OcppVersion>,
+) -> Option<Message> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let elements = value.as_array()?;
+    let unique_id = elements.get(1)?.as_str()?.to_string();
+    let v201 = ocpp_version == Some(OcppVersion::V201);
+    let (code, description) = match elements.first()?.as_u64() {
+        Some(2) => {
+            let code = if v201 {
+                CallErrorCode::RpcFrameworkError
+            } else {
+                CallErrorCode::FormationViolation
+            };
+            (
+                code,
+                "CALL frame is not [2, uniqueId, action, payload]".to_string(),
+            )
+        }
+        Some(3) | Some(4) => return None,
+        other => {
+            let code = if v201 {
+                CallErrorCode::MessageTypeNotSupported
+            } else {
+                CallErrorCode::GenericError
+            };
+            let type_id = other.map_or_else(|| elements[0].to_string(), |n| n.to_string());
+            (code, format!("MessageTypeId {type_id} is not supported"))
+        }
+    };
+    Some(Message::call_error(unique_id, code, description, None))
 }
 
 /// Per-charge-point send/receive loop.
@@ -976,32 +1133,44 @@ async fn handle_cp_socket(
     socket: WebSocket,
     charge_point_id: String,
     sub_protocol: String,
+    peer_addr: String,
     state: Arc<ServerState>,
 ) {
-    let mut info = ConnectionInfo::new(charge_point_id.clone(), "csms".to_string());
+    let ocpp_version = OcppVersion::from_subprotocol(&sub_protocol);
+    let mut info = ConnectionInfo::new(peer_addr.clone(), "csms".to_string());
     // Record the *negotiated* subprotocol (e.g. `ocpp2.0.1` for a 2.0.1
     // station), not a hardcoded `ocpp1.6`, so `ConnectionInfo::sub_protocol`
     // reflects the version this session actually speaks.
-    info.sub_protocol = Some(sub_protocol);
+    info.sub_protocol = Some(sub_protocol.clone());
+    info.charge_point_id = Some(charge_point_id.clone());
+    info.ocpp_version = ocpp_version;
     let connection_id = info.id;
+    // Handed to the message handler with every CALL, so it can answer each
+    // station for itself.
+    let context = MessageContext::new(connection_id, charge_point_id.clone(), sub_protocol);
 
     // Outbound channel: `OcppServer::call` pushes CALL frames here; this loop
     // drains them to the sink. Pending map: correlates the CP's responses.
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<WsMessage>();
     let pending = Arc::new(PendingCallMap::new());
 
+    let close = CancellationToken::new();
     state.connections.insert(connection_id, info);
+    state.session_close.insert(connection_id, close.clone());
     state.cp_handles.insert(
         charge_point_id.clone(),
         CpHandle {
             connection_id,
             outbound: out_tx,
             pending: Arc::clone(&pending),
+            ocpp_version,
         },
     );
     let _ = state.event_tx.send(TransportEvent::Connected {
         connection_id,
-        remote_addr: charge_point_id.clone(),
+        remote_addr: peer_addr,
+        charge_point_id: Some(charge_point_id.clone()),
+        ocpp_version,
     });
     info!(
         "ChargePoint '{}' connected (id={})",
@@ -1009,9 +1178,21 @@ async fn handle_cp_socket(
     );
 
     let (mut sink, mut stream) = socket.split();
+    let mut close_reason = "Connection closed";
 
     'session: loop {
         tokio::select! {
+            // ── Close signal: idle eviction ───────────────────────────────────
+            _ = close.cancelled() => {
+                close_reason = "Idle timeout";
+                // Best effort, bounded: a hung peer must not hold the close.
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    sink.send(WsMessage::Close(None)),
+                )
+                .await;
+                break 'session;
+            }
             // ── Outbound: server-initiated CALL frames ────────────────────────
             outbound = out_rx.recv() => {
                 match outbound {
@@ -1026,6 +1207,13 @@ async fn handle_cp_socket(
             }
             // ── Inbound: frames from the charge point ─────────────────────────
             incoming = stream.next() => {
+                // Any frame from the station counts as activity for
+                // `cleanup_idle_connections`.
+                if let Some(Ok(_)) = &incoming {
+                    if let Some(mut info) = state.connections.get_mut(&connection_id) {
+                        info.update_activity();
+                    }
+                }
                 let text = match incoming {
                     Some(Ok(WsMessage::Text(t))) => t,
                     Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => break 'session,
@@ -1043,32 +1231,14 @@ async fn handle_cp_socket(
                 match classify_frame(&text) {
                     Some(Message::Call(call)) => {
                         let unique_id = call.unique_id.clone();
-                        // `StatusNotification` is the one inbound action the CSMS
-                        // surfaces as a *semantic* event (#47). The `cp_id` lives
+                        // Actions the CSMS also surfaces as typed events (#47,
+                        // #66, #345, and their 2.0.1 twins). The `cp_id` lives
                         // here at the connection layer, not in the payload the
-                        // dispatcher sees, so we snapshot the payload before
-                        // wrapping the frame and emit the event only after the
-                        // handler accepts it (below) — keeping the empty CALLRESULT
-                        // and avoiding an event for a frame the CSMS rejects.
-                        let status_payload = (call.action
-                            == StatusNotificationRequest::ACTION_NAME)
-                            .then(|| call.payload.clone());
-                        // Snapshot Start/StopTransaction requests the same way:
-                        // the transaction-lifecycle events (#66) need the request
-                        // fields, and — for StartTransaction — the CSMS-assigned
-                        // `transactionId` from the *response*, so we emit only
-                        // after an accepted CALLRESULT (below).
-                        let txn_request = (call.action == StartTransactionRequest::ACTION_NAME
-                            || call.action == StopTransactionRequest::ACTION_NAME)
-                            .then(|| (call.action.clone(), call.payload.clone()));
-                        // Snapshot BootNotification / MeterValues the same way
-                        // (#345): both carry all their event fields in the
-                        // *request*, but — like the transaction events — we emit
-                        // only on an accepted CALLRESULT so a refused CALL
-                        // surfaces nothing.
-                        let lifecycle_request = (call.action
-                            == BootNotificationRequest::ACTION_NAME
-                            || call.action == MeterValuesRequest::ACTION_NAME)
+                        // dispatcher sees, so the request is snapshotted before
+                        // the frame is handed over, and the event is emitted only
+                        // after the handler *accepted* the CALL (a CALLRESULT,
+                        // never a CALLERROR), so a refused CALL surfaces nothing.
+                        let event_request = has_typed_event(ocpp_version, &call.action)
                             .then(|| (call.action.clone(), call.payload.clone()));
                         let msg = Message::Call(call);
 
@@ -1077,66 +1247,21 @@ async fn handle_cp_socket(
                             message: msg.clone(),
                         });
 
-                        let dispatch_result = state.message_handler.handle_message(msg).await;
+                        let dispatch_result = state
+                            .message_handler
+                            .handle_message_from(msg, &context)
+                            .await;
 
-                        // Emit the connector-state event for an accepted
-                        // StatusNotification. Deserialization (which validates the
-                        // status/error enums) doubles as a guard against emitting
-                        // for a malformed payload the dispatcher would also reject.
-                        if dispatch_result.is_ok() {
-                            if let Some(payload) = status_payload {
-                                match serde_json::from_value::<StatusNotificationRequest>(payload) {
-                                    Ok(req) => {
-                                        info!(
-                                            "ChargePoint '{}' connector {} -> {:?}",
-                                            charge_point_id, req.connector_id, req.status
-                                        );
-                                        let _ = state.event_tx.send(
-                                            TransportEvent::StatusNotification {
-                                                cp_id: charge_point_id.clone(),
-                                                connector_id: req.connector_id,
-                                                status: req.status,
-                                            },
-                                        );
-                                    }
-                                    Err(e) => warn!(
-                                        "Accepted StatusNotification from '{}' failed to decode for event: {}",
-                                        charge_point_id, e
-                                    ),
-                                }
-                            }
-                        }
-
-                        // Transaction-lifecycle events (#66): emit only when the
-                        // handler *accepted* the CALL (a real CALLRESULT, not a
-                        // CALLERROR), reading the CSMS-assigned `transactionId`
-                        // out of the StartTransaction response. A rejected CALL —
-                        // which comes back as `Ok(Some(Message::CallError))` from
-                        // `DispatchHandler`, or `Err(..)` from a bespoke handler —
-                        // produces no event.
-                        if let (Some((action, req_payload)), Ok(Some(Message::CallResult(result)))) =
-                            (txn_request, &dispatch_result)
+                        if let (Some((action, request)), Ok(Some(Message::CallResult(result)))) =
+                            (event_request, &dispatch_result)
                         {
-                            emit_transaction_event(
+                            emit_typed_event(
                                 &state.event_tx,
                                 &charge_point_id,
+                                ocpp_version,
                                 &action,
-                                &req_payload,
+                                request,
                                 &result.payload,
-                            );
-                        }
-
-                        // BootNotification / MeterValues events (#345): same
-                        // acceptance gate as the transaction events — only a real
-                        // CALLRESULT, never a CALLERROR, surfaces an event.
-                        if let (Some((action, req_payload)), Ok(Some(Message::CallResult(_)))) =
-                            (lifecycle_request, &dispatch_result)
-                        {
-                            emit_lifecycle_event(
-                                &state.event_tx,
-                                &charge_point_id,
-                                &action,
-                                &req_payload,
                             );
                         }
 
@@ -1190,6 +1315,10 @@ async fn handle_cp_socket(
                             );
                         }
                     }
+                    Some(other) => {
+                        // A frame kind this release decodes but does not act on.
+                        warn!("Ignoring {:?} frame from '{}'", other.message_type(), charge_point_id);
+                    }
                     None => {
                         // A CALLERROR whose `error_code` is outside the spec set
                         // fails `classify_frame`'s strict decode (`.ok()` → None).
@@ -1206,8 +1335,21 @@ async fn handle_cp_socket(
                                     charge_point_id, unique_id
                                 );
                             }
+                        } else if let Some((unique_id, err)) = malformed_call_result(&text) {
+                            warn!("Malformed CALLRESULT from '{}'", charge_point_id);
+                            pending.reject(&unique_id, err);
+                        } else if let Some(reply) = reply_to_undecodable_frame(&text, ocpp_version) {
+                            warn!(
+                                "Malformed OCPP frame from '{}'; answering with a CALLERROR",
+                                charge_point_id
+                            );
+                            if let Ok(reply) = serde_json::to_string(&reply) {
+                                if sink.send(WsMessage::Text(reply)).await.is_err() {
+                                    break 'session;
+                                }
+                            }
                         } else {
-                            // Cannot correlate without a parseable frame — log and continue.
+                            // Cannot correlate without a MessageId — log and continue.
                             warn!("Malformed OCPP frame from '{}'", charge_point_id);
                         }
                     }
@@ -1228,10 +1370,15 @@ async fn handle_cp_socket(
         .cp_handles
         .remove_if(&charge_point_id, |_, h| h.connection_id == connection_id);
     pending.cancel_all();
+    // Remove the connection entry before the close signal: once the signal is
+    // gone, `cleanup_idle_connections` treats a remaining entry as stale and
+    // reports it itself, so the entry must already be gone by then or the
+    // station would get two `Disconnected` events.
     state.connections.remove(&connection_id);
+    state.session_close.remove(&connection_id);
     let _ = state.event_tx.send(TransportEvent::Disconnected {
         connection_id,
-        reason: "Connection closed".to_string(),
+        reason: close_reason.to_string(),
     });
     info!("ChargePoint '{}' disconnected", charge_point_id);
 }
@@ -1245,8 +1392,7 @@ async fn handle_cp_socket(
 /// the reference's spec-canonical description and a `{"cause": …}` detail; every
 /// other variant keeps its `Display` text and empty details.
 ///
-/// `ocpp_version` is the negotiated version label (`"1.6"` / `"2.0.1"`) of the
-/// routing dispatcher, threaded from
+/// `ocpp_version` is the OCPP version of the routing dispatcher, threaded from
 /// [`ActionDispatcher::ocpp_version`](ocpp_messages::ActionDispatcher::ocpp_version)
 /// so the `NotSupported` cause can embed it byte-exactly as the reference does
 /// (`_raise_key_error`: `f"{action} not supported by OCPP{version}."`). `None`
@@ -1256,7 +1402,7 @@ async fn handle_cp_socket(
 pub(crate) fn build_call_error(
     unique_id: &str,
     error: &OcppError,
-    ocpp_version: Option<&str>,
+    ocpp_version: Option<OcppVersion>,
 ) -> Message {
     // Port of `_raise_key_error` + `create_call_error` from
     // `ocpp/charge_point.py`: the two unrouted-action errors carry the
@@ -1335,126 +1481,172 @@ pub(crate) fn build_call_error(
             }
             _ => (CallErrorCode::InternalError, error.to_string(), None),
         };
+    // A malformed payload is `FormatViolation` on 2.0.1, `FormationViolation`
+    // on 1.6J.
+    let code = match ocpp_version {
+        Some(version) => code.for_version(version),
+        None => code,
+    };
     Message::call_error(unique_id.to_string(), code, description, details)
 }
 
-/// Emit the semantic transaction-lifecycle [`TransportEvent`] for an accepted
-/// `StartTransaction` / `StopTransaction` CALL.
-///
-/// Two pieces of context the version-generic dispatcher can't see are bridged
-/// into a typed event for hosts that embed the CSMS (issue #66): the `cp_id`
-/// (which lives at the connection layer, not the payload) and, for
-/// `StartTransaction`, the CSMS-assigned `transactionId` (which lives in the
-/// *response*, not the request). Called only for an accepted CALLRESULT, so a
-/// rejected transaction never surfaces an event; a payload that nonetheless
-/// fails to deserialize is skipped rather than panicking the receive loop.
-///
-/// Mirrors the reference's `@on('StartTransaction')` / `@on('StopTransaction')`
-/// central-system handlers
-/// ([`examples/v16/central_system.py`](https://github.com/mobilityhouse/ocpp/blob/master/examples/v16/central_system.py)).
-fn emit_transaction_event(
-    event_tx: &mpsc::UnboundedSender<TransportEvent>,
-    cp_id: &str,
-    action: &str,
-    request_payload: &serde_json::Value,
-    response_payload: &serde_json::Value,
-) {
-    if action == StartTransactionRequest::ACTION_NAME {
-        let (Ok(req), Ok(resp)) = (
-            serde_json::from_value::<StartTransactionRequest>(request_payload.clone()),
-            serde_json::from_value::<StartTransactionResponse>(response_payload.clone()),
-        ) else {
-            warn!("Accepted StartTransaction from '{cp_id}' failed to decode for event");
-            return;
-        };
-        info!(
-            "ChargePoint '{}' started transaction {} on connector {}",
-            cp_id, resp.transaction_id, req.connector_id
-        );
-        let _ = event_tx.send(TransportEvent::TransactionStarted {
-            cp_id: cp_id.to_string(),
-            connector_id: req.connector_id,
-            id_tag: req.id_tag,
-            meter_start: req.meter_start,
-            timestamp: req.timestamp,
-            transaction_id: resp.transaction_id,
-        });
-    } else if action == StopTransactionRequest::ACTION_NAME {
-        let Ok(req) = serde_json::from_value::<StopTransactionRequest>(request_payload.clone())
-        else {
-            warn!("Accepted StopTransaction from '{cp_id}' failed to decode for event");
-            return;
-        };
-        info!(
-            "ChargePoint '{}' stopped transaction {} (meterStop {})",
-            cp_id, req.transaction_id, req.meter_stop
-        );
-        let _ = event_tx.send(TransportEvent::TransactionStopped {
-            cp_id: cp_id.to_string(),
-            transaction_id: req.transaction_id,
-            meter_stop: req.meter_stop,
-            timestamp: req.timestamp,
-            reason: req.reason,
-            id_tag: req.id_tag,
-        });
+/// Whether an accepted CALL of `action` from a session of `version` is also
+/// surfaced as a typed [`TransportEvent`]. A session whose subprotocol this
+/// library does not speak gets none: its payloads could not be decoded.
+fn has_typed_event(version: Option<OcppVersion>, action: &str) -> bool {
+    match version {
+        Some(OcppVersion::V16J) => matches!(
+            action,
+            "BootNotification"
+                | "StatusNotification"
+                | "StartTransaction"
+                | "StopTransaction"
+                | "MeterValues"
+        ),
+        Some(OcppVersion::V201) => matches!(
+            action,
+            "BootNotification" | "StatusNotification" | "TransactionEvent" | "MeterValues"
+        ),
+        _ => false,
     }
 }
 
-/// Emit the semantic [`TransportEvent`] for an accepted `BootNotification` /
-/// `MeterValues` CALL (issue #345, part of the charge-hub embeddable-CSMS
-/// surface #66).
-///
-/// Both actions carry all their event fields in the *request* (unlike
-/// `StartTransaction`, whose id lives in the response), but — like the
-/// transaction-lifecycle events — the event is emitted only for an accepted
-/// CALLRESULT, so a CALL the CSMS refuses surfaces nothing. The `cp_id` is
-/// bridged from the connection layer. A payload that nonetheless fails to
-/// deserialize is logged and skipped rather than panicking the receive loop.
-///
-/// Mirrors the reference's `@on('BootNotification')` / `@on('MeterValues')`
-/// central-system handlers
-/// ([`examples/v16/central_system.py`](https://github.com/mobilityhouse/ocpp/blob/master/examples/v16/central_system.py)).
-fn emit_lifecycle_event(
-    event_tx: &mpsc::UnboundedSender<TransportEvent>,
+/// Decode `payload` as `T` for a typed event, or log and skip: the handler
+/// accepted the CALL, so a payload that still fails to decode is a bug worth a
+/// warning, never a panic in the receive loop.
+fn decode_for_event<T: serde::de::DeserializeOwned>(
     cp_id: &str,
     action: &str,
-    request_payload: &serde_json::Value,
+    payload: serde_json::Value,
+) -> Option<T> {
+    serde_json::from_value(payload)
+        .map_err(|e| warn!("Accepted {action} from '{cp_id}' failed to decode for event: {e}"))
+        .ok()
+}
+
+/// Emit the typed [`TransportEvent`] for an accepted CALL (one that
+/// [`has_typed_event`]), decoded with the session's OCPP version.
+///
+/// 1.6J: `BootNotification`, `StatusNotification`, `StartTransaction` (with the
+/// CSMS-assigned id from the response), `StopTransaction`, `MeterValues`.
+/// 2.0.1: the `*V201` events carrying the typed request. Mirrors the reference's
+/// central-system `@on` handlers
+/// ([`examples/v16/central_system.py`](https://github.com/mobilityhouse/ocpp/blob/master/examples/v16/central_system.py)).
+fn emit_typed_event(
+    event_tx: &mpsc::UnboundedSender<TransportEvent>,
+    cp_id: &str,
+    version: Option<OcppVersion>,
+    action: &str,
+    request: serde_json::Value,
+    response: &serde_json::Value,
 ) {
-    if action == BootNotificationRequest::ACTION_NAME {
-        let Ok(req) = serde_json::from_value::<BootNotificationRequest>(request_payload.clone())
-        else {
-            warn!("Accepted BootNotification from '{cp_id}' failed to decode for event");
-            return;
-        };
-        info!(
-            "ChargePoint '{}' booted (vendor '{}', model '{}')",
-            cp_id, req.charge_point_vendor, req.charge_point_model
-        );
-        let _ = event_tx.send(TransportEvent::BootNotification {
-            cp_id: cp_id.to_string(),
-            vendor: req.charge_point_vendor,
-            model: req.charge_point_model,
-            serial_number: req.charge_point_serial_number,
-            firmware_version: req.firmware_version,
-        });
-    } else if action == MeterValuesRequest::ACTION_NAME {
-        let Ok(req) = serde_json::from_value::<MeterValuesRequest>(request_payload.clone()) else {
-            warn!("Accepted MeterValues from '{cp_id}' failed to decode for event");
-            return;
-        };
-        info!(
-            "ChargePoint '{}' reported {} meter value(s) on connector {} (txn {:?})",
-            cp_id,
-            req.meter_values.len(),
-            req.connector_id,
-            req.transaction_id
-        );
-        let _ = event_tx.send(TransportEvent::MeterValues {
-            cp_id: cp_id.to_string(),
-            connector_id: req.connector_id,
-            transaction_id: req.transaction_id,
-            meter_values: req.meter_values,
-        });
+    let cp = cp_id.to_string();
+    let event = match (version, action) {
+        (Some(OcppVersion::V16J), "BootNotification") => {
+            decode_for_event::<BootNotificationRequest>(cp_id, action, request).map(|req| {
+                info!(
+                    "ChargePoint '{}' booted (vendor '{}', model '{}')",
+                    cp_id, req.charge_point_vendor, req.charge_point_model
+                );
+                TransportEvent::BootNotification {
+                    cp_id: cp,
+                    vendor: req.charge_point_vendor,
+                    model: req.charge_point_model,
+                    serial_number: req.charge_point_serial_number,
+                    firmware_version: req.firmware_version,
+                }
+            })
+        }
+        (Some(OcppVersion::V16J), "StatusNotification") => {
+            decode_for_event::<StatusNotificationRequest>(cp_id, action, request).map(|req| {
+                info!(
+                    "ChargePoint '{}' connector {} -> {:?}",
+                    cp_id, req.connector_id, req.status
+                );
+                TransportEvent::StatusNotification {
+                    cp_id: cp,
+                    connector_id: req.connector_id,
+                    status: req.status,
+                }
+            })
+        }
+        (Some(OcppVersion::V16J), "StartTransaction") => {
+            let req = decode_for_event::<StartTransactionRequest>(cp_id, action, request);
+            let resp =
+                decode_for_event::<StartTransactionResponse>(cp_id, action, response.clone());
+            req.zip(resp).map(|(req, resp)| {
+                info!(
+                    "ChargePoint '{}' started transaction {} on connector {}",
+                    cp_id, resp.transaction_id, req.connector_id
+                );
+                TransportEvent::TransactionStarted {
+                    cp_id: cp,
+                    connector_id: req.connector_id,
+                    id_tag: req.id_tag,
+                    meter_start: req.meter_start,
+                    timestamp: req.timestamp,
+                    transaction_id: resp.transaction_id,
+                }
+            })
+        }
+        (Some(OcppVersion::V16J), "StopTransaction") => {
+            decode_for_event::<StopTransactionRequest>(cp_id, action, request).map(|req| {
+                info!(
+                    "ChargePoint '{}' stopped transaction {} (meterStop {})",
+                    cp_id, req.transaction_id, req.meter_stop
+                );
+                TransportEvent::TransactionStopped {
+                    cp_id: cp,
+                    transaction_id: req.transaction_id,
+                    meter_stop: req.meter_stop,
+                    timestamp: req.timestamp,
+                    reason: req.reason,
+                    id_tag: req.id_tag,
+                }
+            })
+        }
+        (Some(OcppVersion::V16J), "MeterValues") => {
+            decode_for_event::<MeterValuesRequest>(cp_id, action, request).map(|req| {
+                TransportEvent::MeterValues {
+                    cp_id: cp,
+                    connector_id: req.connector_id,
+                    transaction_id: req.transaction_id,
+                    meter_values: req.meter_values,
+                }
+            })
+        }
+        (Some(OcppVersion::V201), "BootNotification") => {
+            decode_for_event::<ocpp_messages::v201::BootNotificationRequest>(cp_id, action, request)
+                .map(|req| TransportEvent::BootNotificationV201 {
+                    cp_id: cp,
+                    request: Box::new(req),
+                })
+        }
+        (Some(OcppVersion::V201), "StatusNotification") => decode_for_event::<
+            ocpp_messages::v201::StatusNotificationRequest,
+        >(cp_id, action, request)
+        .map(|req| TransportEvent::StatusNotificationV201 {
+            cp_id: cp,
+            request: Box::new(req),
+        }),
+        (Some(OcppVersion::V201), "TransactionEvent") => {
+            decode_for_event::<ocpp_messages::v201::TransactionEventRequest>(cp_id, action, request)
+                .map(|req| TransportEvent::TransactionEventV201 {
+                    cp_id: cp,
+                    request: Box::new(req),
+                })
+        }
+        (Some(OcppVersion::V201), "MeterValues") => decode_for_event::<
+            ocpp_messages::v201::MeterValuesRequest,
+        >(cp_id, action, request)
+        .map(|req| TransportEvent::MeterValuesV201 {
+            cp_id: cp,
+            request: Box::new(req),
+        }),
+        _ => None,
+    };
+    if let Some(event) = event {
+        let _ = event_tx.send(event);
     }
 }
 
@@ -1601,8 +1793,8 @@ mod tests {
         };
         let v: serde_json::Value = serde_json::from_str(&text).unwrap();
         (
-            v.get("2").and_then(|a| a.as_str()).unwrap().to_string(),
-            v.get("1").and_then(|i| i.as_str()).unwrap().to_string(),
+            v.get(2).and_then(|a| a.as_str()).unwrap().to_string(),
+            v.get(1).and_then(|i| i.as_str()).unwrap().to_string(),
         )
     }
 
@@ -1951,6 +2143,127 @@ mod tests {
 
         let removed = server.cleanup_idle_connections().await.unwrap();
         assert_eq!(removed, 1);
+        assert_eq!(server.connection_count(), 0);
+    }
+
+    /// Wait up to `within` for the next `Disconnected` event; return its reason.
+    async fn next_disconnect(
+        events: &mut mpsc::UnboundedReceiver<TransportEvent>,
+        within: Duration,
+    ) -> Option<String> {
+        timeout(within, async {
+            loop {
+                match events.recv().await {
+                    Some(TransportEvent::Disconnected { reason, .. }) => break Some(reason),
+                    Some(_) => continue,
+                    None => break None,
+                }
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    #[tokio::test]
+    async fn idle_cleanup_spares_an_active_station_and_closes_a_silent_one() {
+        // Idle window 2 × 300 ms. The station talks every ~100 ms, so a
+        // scheduler stall of up to ~500 ms still leaves it active.
+        let config = TransportConfig {
+            keep_alive_interval: Duration::from_millis(300),
+            ..Default::default()
+        };
+        let (mut server, mut events) = OcppServer::new(config, Arc::new(EchoHandler));
+        server.start("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut ws = connect_cp(&server, addr, "CP-IDLE").await;
+
+        // Keep talking for longer than the idle window: every frame refreshes
+        // the connection's activity, so it is not idle.
+        for _ in 0..9 {
+            let call = Message::call("Heartbeat".to_string(), serde_json::json!({})).unwrap();
+            ws.send(WsMsg::Text(serde_json::to_string(&call).unwrap()))
+                .await
+                .unwrap();
+            let _reply = timeout(Duration::from_secs(2), ws.next()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(server.cleanup_idle_connections().await.unwrap(), 0);
+        assert!(server.is_cp_connected("CP-IDLE"));
+
+        // Go quiet past the window: the session is closed for real.
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        assert_eq!(server.cleanup_idle_connections().await.unwrap(), 1);
+        assert_eq!(
+            next_disconnect(&mut events, Duration::from_secs(2))
+                .await
+                .as_deref(),
+            Some("Idle timeout"),
+            "the idle session ran its teardown with the eviction reason"
+        );
+        assert!(!server.is_cp_connected("CP-IDLE"));
+        assert_eq!(server.connection_count(), 0);
+        // The station sees its socket close.
+        let end = timeout(Duration::from_secs(2), ws.next()).await.unwrap();
+        assert!(matches!(
+            end,
+            None | Some(Ok(WsMsg::Close(_))) | Some(Err(_))
+        ));
+
+        server.stop().await.unwrap();
+    }
+
+    /// A station that hangs with a CSMS call in flight is closed at once, not
+    /// when the call times out, and reported exactly once however often the
+    /// host runs the cleanup.
+    #[tokio::test]
+    async fn idle_cleanup_closes_a_hung_station_with_a_call_in_flight_once() {
+        let config = TransportConfig {
+            keep_alive_interval: Duration::from_millis(100),
+            ..Default::default()
+        };
+        let (mut server, mut events) = OcppServer::new(config, Arc::new(EchoHandler));
+        server.start("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut ws = connect_cp(&server, addr, "CP-HUNG").await;
+        let server = Arc::new(server);
+
+        // The CSMS sends a call (30 s default timeout) that the station never
+        // answers.
+        let caller = {
+            let server = Arc::clone(&server);
+            tokio::spawn(async move { server.call("CP-HUNG", remote_start("TAG")).await })
+        };
+        let frame = timeout(Duration::from_secs(2), ws.next()).await.unwrap();
+        assert!(
+            matches!(frame, Some(Ok(WsMsg::Text(_)))),
+            "the CALL reached the station"
+        );
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(server.cleanup_idle_connections().await.unwrap(), 1);
+        // A second pass, as a host on a short timer would run, must not report
+        // the same session again.
+        assert_eq!(server.cleanup_idle_connections().await.unwrap(), 0);
+
+        assert_eq!(
+            next_disconnect(&mut events, Duration::from_secs(2))
+                .await
+                .as_deref(),
+            Some("Idle timeout")
+        );
+        let result = timeout(Duration::from_secs(2), caller)
+            .await
+            .expect("the in-flight call ends with the session, not at its 30 s timeout")
+            .unwrap();
+        assert!(result.is_err());
+
+        assert_eq!(server.cleanup_idle_connections().await.unwrap(), 0);
+        assert_eq!(
+            next_disconnect(&mut events, Duration::from_millis(300)).await,
+            None,
+            "exactly one Disconnected per session"
+        );
         assert_eq!(server.connection_count(), 0);
     }
 
@@ -2705,7 +3018,7 @@ mod tests {
         let call_text = status_notification_frame(1, "Charging");
         let call_id = {
             let v: serde_json::Value = serde_json::from_str(&call_text).unwrap();
-            v.get("1").and_then(|i| i.as_str()).unwrap().to_string()
+            v.get(1).and_then(|i| i.as_str()).unwrap().to_string()
         };
         ws.send(WsMsg::Text(call_text)).await.unwrap();
 
