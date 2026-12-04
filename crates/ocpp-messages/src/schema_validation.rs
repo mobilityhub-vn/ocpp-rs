@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 use jsonschema::error::ValidationErrorKind;
-use ocpp_types::{OcppError, OcppResult, SchemaKeyword};
+use ocpp_types::{OcppError, OcppResult, OcppVersion, SchemaKeyword};
 use serde_json::Value;
 
 /// (schema-name, embedded JSON text) pairs for all 78 OCPP 1.6J schemas.
@@ -843,11 +843,10 @@ static SCHEMA_TEXTS_V201: &[(&str, &str)] = &[
 pub struct SchemaValidator {
     /// action-name → parsed JSON Schema value
     schemas: HashMap<String, Value>,
-    /// OCPP version label (`"1.6"` / `"2.0.1"`) this validator's bundled schema
-    /// set targets. Supplies the version context the reference threads into
+    /// The OCPP version this validator's bundled schema set targets. Supplies the version context the reference threads into
     /// `_raise_key_error` for the unrouted-action `NotSupported` cause
     /// (`f"{action} not supported by OCPP{version}."`).
-    ocpp_version: &'static str,
+    ocpp_version: OcppVersion,
 }
 
 impl SchemaValidator {
@@ -866,7 +865,7 @@ impl SchemaValidator {
         }
         Self {
             schemas,
-            ocpp_version: "1.6",
+            ocpp_version: OcppVersion::V16J,
         }
     }
 
@@ -886,19 +885,28 @@ impl SchemaValidator {
         }
         Self {
             schemas,
-            ocpp_version: "2.0.1",
+            ocpp_version: OcppVersion::V201,
         }
     }
 
-    /// The OCPP version label (`"1.6"` / `"2.0.1"`) this validator's bundled
-    /// schema set targets.
+    /// Build the validator for `version`: [`v16j`](Self::v16j) or
+    /// [`v201`](Self::v201).
+    pub fn for_version(version: OcppVersion) -> Self {
+        match version {
+            OcppVersion::V16J => Self::v16j(),
+            OcppVersion::V201 => Self::v201(),
+        }
+    }
+
+    /// The OCPP version this validator's bundled schema set targets (its
+    /// `Display` is the label `1.6` / `2.0.1`).
     ///
     /// This is the version context the reference threads into `_raise_key_error`
     /// ([`ocpp/charge_point.py`](https://github.com/mobilityhouse/ocpp/blob/master/ocpp/charge_point.py))
     /// to build the unrouted-action `NotSupported` cause
     /// (`f"{action} not supported by OCPP{version}."`); the CALLERROR builder
     /// reads it via [`ActionDispatcher::ocpp_version`](crate::ActionDispatcher::ocpp_version).
-    pub fn ocpp_version(&self) -> &'static str {
+    pub fn ocpp_version(&self) -> OcppVersion {
         self.ocpp_version
     }
 

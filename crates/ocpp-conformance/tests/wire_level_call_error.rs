@@ -30,12 +30,9 @@
 //!
 //! ## Wire representation
 //!
-//! `ocpp-rs` frames are the object form (`Message` uses `#[serde(rename = "0")]`
-//! …), not the classic OCPP-J array — `recover_inbound_call_error` keys on
-//! `value["0"] == "CALLERROR"`. So a CALL is
-//! `{"0":"CALL","1":<uid>,"2":<action>,"3":<payload>}`, a CALLRESULT is
-//! `{"0":"CALLRESULT","1":<uid>,"2":<payload>}`, and the out-of-spec CALLERROR
-//! this suite injects is `{"0":"CALLERROR","1":<uid>,"2":"418","3":…,"4":{}}`.
+//! Frames are OCPP-J arrays: a CALL is `[2,<uid>,<action>,<payload>]`, a
+//! CALLRESULT is `[3,<uid>,<payload>]`, and the out-of-spec CALLERROR this
+//! suite injects is `[4,<uid>,"418",…,{}]`.
 //!
 //! ## Reference
 //!
@@ -66,37 +63,29 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 /// the call resolves in milliseconds, so this never actually elapses.
 const CALL_GUARD: Duration = Duration::from_secs(5);
 
-/// Encode an out-of-spec CALLERROR (object form) echoing `uid`. `"418"` is not a
+/// Encode an out-of-spec OCPP-J CALLERROR echoing `uid`. `"418"` is not a
 /// member of [`CallErrorCode`], so a conformant `OcppServer` can never emit it;
 /// only a hand-crafted peer can, which is the whole point of this suite.
 fn out_of_spec_call_error(uid: &str) -> String {
-    serde_json::to_string(&json!({
-        "0": "CALLERROR",
-        "1": uid,
-        "2": "418",
-        "3": "I'm a teapot",
-        "4": {},
-    }))
-    .expect("serialize CALLERROR")
+    serde_json::to_string(&json!([4, uid, "418", "I'm a teapot", {}])).expect("serialize CALLERROR")
 }
 
-/// Encode a CALLRESULT (object form) carrying `payload` for `uid`.
+/// Encode a CALLRESULT carrying `payload` for `uid`.
 fn call_result(uid: &str, payload: Value) -> String {
-    serde_json::to_string(&json!({ "0": "CALLRESULT", "1": uid, "2": payload }))
-        .expect("serialize CALLRESULT")
+    serde_json::to_string(&json!([3, uid, payload])).expect("serialize CALLRESULT")
 }
 
-/// The action name of an inbound CALL frame (`"2"`), or `None` if the frame is
-/// not a CALL / carries no string action.
+/// The action name of an inbound CALL frame (element 2), or `None` if the
+/// frame is not a CALL / carries no string action.
 fn call_action(v: &Value) -> Option<&str> {
-    (v.get("0").and_then(Value::as_str) == Some("CALL"))
-        .then(|| v.get("2").and_then(Value::as_str))
+    (v.get(0).and_then(Value::as_u64) == Some(2))
+        .then(|| v.get(2).and_then(Value::as_str))
         .flatten()
 }
 
-/// The `unique_id` (`"1"`) of any frame, or `""` if absent.
+/// The `unique_id` (element 1) of any frame, or `""` if absent.
 fn unique_id(v: &Value) -> String {
-    v.get("1")
+    v.get(1)
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string()

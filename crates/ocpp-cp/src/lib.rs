@@ -1180,12 +1180,6 @@ impl TransportMessageHandler for CpHandler {
                     .event_sender
                     .send(ChargePointEvent::Disconnected { reason });
             }
-            TransportEvent::Error { error, .. } => {
-                error!("Transport error: {}", error);
-                let _ = self.event_sender.send(ChargePointEvent::Error {
-                    error: ChargePointError::TransportError(error.to_string()),
-                });
-            }
             _ => {}
         }
     }
@@ -10977,12 +10971,6 @@ impl TransportMessageHandler for ChargePoint {
                 let _ = self
                     .event_sender
                     .send(ChargePointEvent::Disconnected { reason });
-            }
-            TransportEvent::Error { error, .. } => {
-                error!("Transport error: {}", error);
-                let _ = self.event_sender.send(ChargePointEvent::Error {
-                    error: ChargePointError::TransportError(error.to_string()),
-                });
             }
             _ => {}
         }

@@ -1,22 +1,26 @@
 //! Message envelope types for OCPP protocol
 
 use crate::{CallErrorCode, MessageType, OcppError, OcppResult};
-use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::Value;
 use uuid::Uuid;
 
 /// OCPP message envelope that wraps all message types.
 ///
-/// Serializes (via the `untagged` derive) as the inner variant's object, whose
-/// `"0"` key carries the [`MessageType`] discriminator (`"CALL"` / `"CALLRESULT"`
-/// / `"CALLERROR"`). Deserialization is **hand-written** to dispatch on that
-/// discriminator rather than a `serde(untagged)` first-match: the three variants
-/// share the `"0".."3"` key prefix, and a `CALLERROR`'s `"2"` is a string error
-/// code that also satisfies `CallMessage`'s `"2"` action string — so an untagged
-/// decode silently mis-reads every inbound `CALLERROR` as a `Call`, leaving the
-/// real CALLERROR uncorrelated to its pending call. Dispatching on `"0"` keeps
-/// each frame on its own variant (Issue #321).
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(untagged)]
+/// Serializes as the OCPP-J RPC frame: a JSON **array** whose first element is
+/// the MessageTypeId (OCPP-J 1.6 section 4.1.3, OCPP 2.0.1 part 4 section 4.1):
+///
+/// | Frame | Wire form |
+/// |---|---|
+/// | CALL | `[2, "<uniqueId>", "<Action>", {payload}]` |
+/// | CALLRESULT | `[3, "<uniqueId>", {payload}]` |
+/// | CALLERROR | `[4, "<uniqueId>", "<errorCode>", "<errorDescription>", {errorDetails}]` |
+///
+/// Deserialization dispatches on the MessageTypeId, so a CALLERROR is never
+/// misread as a CALL though both carry strings at the same positions
+/// (Issue #321). Anything that is not such an array is refused.
+#[derive(Debug, Clone, PartialEq)]
 pub enum Message {
     /// Call message (request)
     Call(CallMessage),
@@ -26,32 +30,78 @@ pub enum Message {
     CallError(CallErrorMessage),
 }
 
-impl<'de> Deserialize<'de> for Message {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        use serde::de::Error as _;
+impl Serialize for Message {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Message::Call(msg) => msg.serialize(serializer),
+            Message::CallResult(msg) => msg.serialize(serializer),
+            Message::CallError(msg) => msg.serialize(serializer),
+        }
+    }
+}
 
-        // Buffer the frame, then dispatch on the `"0"` message-type
-        // discriminator. JSON (the only wire format for OCPP here) is
-        // self-describing, so buffering into a `Value` is sound.
-        let value = serde_json::Value::deserialize(deserializer)?;
-        match value.get("0").and_then(|t| t.as_str()) {
-            Some("CALL") => serde_json::from_value(value)
+impl<'de> Deserialize<'de> for Message {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Buffer the frame, then dispatch on the MessageTypeId. JSON (the only
+        // wire format for OCPP-J) is self-describing, so buffering is sound.
+        let value = Value::deserialize(deserializer)?;
+        match frame_type_id(&value) {
+            Some(2) => serde_json::from_value(value)
                 .map(Message::Call)
                 .map_err(D::Error::custom),
-            Some("CALLRESULT") => serde_json::from_value(value)
+            Some(3) => serde_json::from_value(value)
                 .map(Message::CallResult)
                 .map_err(D::Error::custom),
-            Some("CALLERROR") => serde_json::from_value(value)
+            Some(4) => serde_json::from_value(value)
                 .map(Message::CallError)
                 .map_err(D::Error::custom),
-            _ => Err(D::Error::custom(
-                "OCPP message: missing or unknown message-type discriminator at key \"0\" \
-                 (expected \"CALL\", \"CALLRESULT\", or \"CALLERROR\")",
+            Some(other) => Err(D::Error::custom(format!(
+                "OCPP-J frame: unsupported MessageTypeId {other} (expected 2, 3 or 4)"
+            ))),
+            None => Err(D::Error::custom(
+                "OCPP-J frame: expected a JSON array starting with a MessageTypeId",
             )),
         }
+    }
+}
+
+/// The MessageTypeId of an OCPP-J frame: the integer that starts the array.
+fn frame_type_id(value: &Value) -> Option<u64> {
+    value.as_array()?.first()?.as_u64()
+}
+
+/// Split an OCPP-J frame into its elements after checking its MessageTypeId and
+/// its length (`min..=max` elements).
+fn frame_elements<E: serde::de::Error>(
+    value: Value,
+    kind: &str,
+    type_id: u8,
+    min: usize,
+    max: usize,
+) -> Result<Vec<Value>, E> {
+    let Value::Array(elements) = value else {
+        return Err(E::custom(format!("{kind} frame: expected a JSON array")));
+    };
+    if elements.first().and_then(Value::as_u64) != Some(u64::from(type_id)) {
+        return Err(E::custom(format!(
+            "{kind} frame: MessageTypeId must be {type_id}"
+        )));
+    }
+    if !(min..=max).contains(&elements.len()) {
+        return Err(E::custom(format!(
+            "{kind} frame: expected {max} elements, got {}",
+            elements.len()
+        )));
+    }
+    Ok(elements)
+}
+
+fn frame_string<E: serde::de::Error>(element: Value, kind: &str, what: &str) -> Result<String, E> {
+    match element {
+        Value::String(text) => Ok(text),
+        other => Err(E::custom(format!(
+            "{kind} frame: {what} must be a string, got {other}"
+        ))),
     }
 }
 
@@ -138,21 +188,47 @@ impl Message {
     }
 }
 
-/// OCPP Call message (request)
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// OCPP Call message (request). On the wire: `[2, "<uniqueId>", "<Action>", {payload}]`.
+#[derive(Debug, Clone, PartialEq)]
 pub struct CallMessage {
     /// Message type identifier (always 2 for Call)
-    #[serde(rename = "0")]
     pub message_type: MessageType,
     /// Unique message identifier
-    #[serde(rename = "1")]
     pub unique_id: String,
     /// Action name (e.g., "Authorize", "StartTransaction")
-    #[serde(rename = "2")]
     pub action: String,
     /// Message payload
-    #[serde(rename = "3")]
     pub payload: serde_json::Value,
+}
+
+impl Serialize for CallMessage {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        (
+            u8::from(MessageType::Call),
+            &self.unique_id,
+            &self.action,
+            &self.payload,
+        )
+            .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for CallMessage {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut it =
+            frame_elements::<D::Error>(Value::deserialize(deserializer)?, "CALL", 2, 4, 4)?
+                .into_iter()
+                .skip(1);
+        let unique_id =
+            frame_string::<D::Error>(it.next().unwrap_or_default(), "CALL", "uniqueId")?;
+        let action = frame_string::<D::Error>(it.next().unwrap_or_default(), "CALL", "action")?;
+        Ok(CallMessage {
+            message_type: MessageType::Call,
+            unique_id,
+            action,
+            payload: it.next().unwrap_or_default(),
+        })
+    }
 }
 
 impl CallMessage {
@@ -221,18 +297,43 @@ impl std::fmt::Display for CallMessage {
     }
 }
 
-/// OCPP CallResult message (successful response)
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// OCPP CallResult message (successful response). On the wire:
+/// `[3, "<uniqueId>", {payload}]`.
+#[derive(Debug, Clone, PartialEq)]
 pub struct CallResultMessage {
     /// Message type identifier (always 3 for CallResult)
-    #[serde(rename = "0")]
     pub message_type: MessageType,
     /// Unique message identifier (same as corresponding Call)
-    #[serde(rename = "1")]
     pub unique_id: String,
     /// Response payload
-    #[serde(rename = "2")]
     pub payload: serde_json::Value,
+}
+
+impl Serialize for CallResultMessage {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        (
+            u8::from(MessageType::CallResult),
+            &self.unique_id,
+            &self.payload,
+        )
+            .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for CallResultMessage {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut it =
+            frame_elements::<D::Error>(Value::deserialize(deserializer)?, "CALLRESULT", 3, 3, 3)?
+                .into_iter()
+                .skip(1);
+        let unique_id =
+            frame_string::<D::Error>(it.next().unwrap_or_default(), "CALLRESULT", "uniqueId")?;
+        Ok(CallResultMessage {
+            message_type: MessageType::CallResult,
+            unique_id,
+            payload: it.next().unwrap_or_default(),
+        })
+    }
 }
 
 impl CallResultMessage {
@@ -282,24 +383,64 @@ impl std::fmt::Display for CallResultMessage {
     }
 }
 
-/// OCPP CallError message (error response)
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// OCPP CallError message (error response). On the wire:
+/// `[4, "<uniqueId>", "<errorCode>", "<errorDescription>", {errorDetails}]`.
+///
+/// Decoding accepts a frame without the trailing `errorDetails` (some stations
+/// omit it) and reads it as `{}`; an error code outside [`CallErrorCode`] fails
+/// the decode (see [`recover_inbound_call_error`] for correlating such a frame).
+#[derive(Debug, Clone, PartialEq)]
 pub struct CallErrorMessage {
     /// Message type identifier (always 4 for CallError)
-    #[serde(rename = "0")]
     pub message_type: MessageType,
     /// Unique message identifier (same as corresponding Call)
-    #[serde(rename = "1")]
     pub unique_id: String,
     /// Error code
-    #[serde(rename = "2")]
     pub error_code: CallErrorCode,
     /// Human-readable error description
-    #[serde(rename = "3")]
     pub error_description: String,
     /// Additional error details
-    #[serde(rename = "4")]
     pub error_details: serde_json::Value,
+}
+
+impl Serialize for CallErrorMessage {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        (
+            u8::from(MessageType::CallError),
+            &self.unique_id,
+            self.error_code.as_str(),
+            &self.error_description,
+            &self.error_details,
+        )
+            .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for CallErrorMessage {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut it =
+            frame_elements::<D::Error>(Value::deserialize(deserializer)?, "CALLERROR", 4, 4, 5)?
+                .into_iter()
+                .skip(1);
+        let unique_id =
+            frame_string::<D::Error>(it.next().unwrap_or_default(), "CALLERROR", "uniqueId")?;
+        let error_code =
+            CallErrorCode::deserialize(it.next().unwrap_or_default()).map_err(D::Error::custom)?;
+        let error_description = frame_string::<D::Error>(
+            it.next().unwrap_or_default(),
+            "CALLERROR",
+            "errorDescription",
+        )?;
+        Ok(CallErrorMessage {
+            message_type: MessageType::CallError,
+            unique_id,
+            error_code,
+            error_description,
+            error_details: it
+                .next()
+                .unwrap_or_else(|| Value::Object(Default::default())),
+        })
+    }
 }
 
 impl CallErrorMessage {
@@ -424,6 +565,8 @@ impl RawMessage {
                     "OccurrenceConstraintViolation" => CallErrorCode::OccurrenceConstraintViolation,
                     "TypeConstraintViolation" => CallErrorCode::TypeConstraintViolation,
                     "GenericError" => CallErrorCode::GenericError,
+                    "RpcFrameworkError" => CallErrorCode::RpcFrameworkError,
+                    "MessageTypeNotSupported" => CallErrorCode::MessageTypeNotSupported,
                     _ => {
                         return Err(OcppError::ProtocolViolation {
                             message: format!("Unknown error code: {}", error_code_str),
@@ -443,7 +586,7 @@ impl RawMessage {
     }
 }
 
-/// Recover an inbound **object-form** CALLERROR frame that the strict [`Message`]
+/// Recover an inbound CALLERROR frame that the strict [`Message`]
 /// deserialize rejected, so the live transport recv loops can still resolve the
 /// correlated pending CALL promptly instead of silently dropping the frame.
 ///
@@ -477,18 +620,18 @@ impl RawMessage {
 /// pending call resolved, with the same defaults [`CallErrorMessage::new`] applies.
 pub fn recover_inbound_call_error(text: &str) -> Option<(String, OcppError)> {
     let value: serde_json::Value = serde_json::from_str(text).ok()?;
-    if value.get("0").and_then(|t| t.as_str()) != Some("CALLERROR") {
+    if frame_type_id(&value) != Some(u64::from(u8::from(MessageType::CallError))) {
         return None;
     }
-    let unique_id = value.get("1").and_then(|v| v.as_str())?.to_string();
-    let error_code = value.get("2").and_then(|v| v.as_str())?.to_string();
+    let unique_id = value.get(1).and_then(|v| v.as_str())?.to_string();
+    let error_code = value.get(2).and_then(|v| v.as_str())?.to_string();
     let error_description = value
-        .get("3")
+        .get(3)
         .and_then(|v| v.as_str())
         .unwrap_or_default()
         .to_string();
     let error_details = value
-        .get("4")
+        .get(4)
         .cloned()
         .unwrap_or_else(|| serde_json::Value::Object(Default::default()));
 
@@ -620,12 +763,120 @@ mod tests {
         }
     }
 
-    /// A frame whose `"0"` discriminator is missing or unrecognized is rejected,
+    /// A frame whose MessageTypeId is missing or unrecognized is rejected,
     /// rather than silently coerced onto a variant.
     #[test]
     fn message_rejects_unknown_discriminator() {
-        assert!(serde_json::from_str::<Message>(r#"{"0":"NOPE","1":"x"}"#).is_err());
-        assert!(serde_json::from_str::<Message>(r#"{"1":"x"}"#).is_err());
+        assert!(serde_json::from_str::<Message>(r#"[5,"x","Heartbeat",{}]"#).is_err());
+        assert!(serde_json::from_str::<Message>(r#"["x"]"#).is_err());
+        assert!(serde_json::from_str::<Message>(r#"[]"#).is_err());
+        // The MessageTypeId is a number, not its name or a numeric string.
+        assert!(serde_json::from_str::<Message>(r#"["2","x","Heartbeat",{}]"#).is_err());
+        assert!(serde_json::from_str::<Message>(r#"["CALL","x","Heartbeat",{}]"#).is_err());
+    }
+
+    /// The wire form is the OCPP-J array, byte for byte (OCPP-J 1.6 section
+    /// 4.1.3, OCPP 2.0.1 part 4 section 4.1). A station or CSMS from another
+    /// vendor reads exactly these frames.
+    #[test]
+    fn frames_go_on_the_wire_as_ocpp_j_arrays() {
+        let call = Message::Call(
+            CallMessage::with_id(
+                "19223201".to_string(),
+                "BootNotification".to_string(),
+                json!({"chargePointVendor": "VendorX", "chargePointModel": "SingleSocketCharger"}),
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            serde_json::to_string(&call).unwrap(),
+            r#"[2,"19223201","BootNotification",{"chargePointModel":"SingleSocketCharger","chargePointVendor":"VendorX"}]"#
+        );
+
+        let result = Message::call_result(
+            "19223201".to_string(),
+            json!({"currentTime": "2013-02-01T20:53:32.486Z", "interval": 300, "status": "Accepted"}),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_string(&result).unwrap(),
+            r#"[3,"19223201",{"currentTime":"2013-02-01T20:53:32.486Z","interval":300,"status":"Accepted"}]"#
+        );
+
+        let error = Message::call_error(
+            "19223201".to_string(),
+            CallErrorCode::NotImplemented,
+            "No handler".to_string(),
+            None,
+        );
+        assert_eq!(
+            serde_json::to_string(&error).unwrap(),
+            r#"[4,"19223201","NotImplemented","No handler",{}]"#
+        );
+    }
+
+    /// Frames from another implementation decode, including the spec's own
+    /// examples with whitespace.
+    #[test]
+    fn frames_from_the_wire_decode_by_message_type_id() {
+        let call: Message = serde_json::from_str(
+            r#"[2, "19223201", "BootNotification", {"chargePointVendor": "VendorX", "chargePointModel": "SingleSocketCharger"}]"#,
+        )
+        .unwrap();
+        match call {
+            Message::Call(c) => {
+                assert_eq!(c.unique_id, "19223201");
+                assert_eq!(c.action, "BootNotification");
+                assert_eq!(c.payload["chargePointVendor"], "VendorX");
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let result: Message =
+            serde_json::from_str(r#"[3, "19223201", {"status": "Accepted"}]"#).unwrap();
+        assert!(matches!(result, Message::CallResult(r) if r.payload["status"] == "Accepted"));
+
+        let error: Message = serde_json::from_str(
+            r#"[4, "162376037", "NotSupported", "SetDisplayMessageRequest not implemented", {}]"#,
+        )
+        .unwrap();
+        match error {
+            Message::CallError(e) => {
+                assert_eq!(e.error_code, CallErrorCode::NotSupported);
+                assert_eq!(
+                    e.error_description,
+                    "SetDisplayMessageRequest not implemented"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // A CALLERROR without the trailing details reads them as `{}`.
+        let error: Message = serde_json::from_str(r#"[4, "1", "GenericError", "boom"]"#).unwrap();
+        assert!(matches!(error, Message::CallError(e) if e.error_details == json!({})));
+    }
+
+    /// Frames of the wrong shape are refused, not guessed at.
+    #[test]
+    fn malformed_frames_are_refused() {
+        for text in [
+            // The pre-1.0 object form of this library was never OCPP-J.
+            r#"{"0":"CALL","1":"x","2":"Heartbeat","3":{}}"#,
+            r#"[2,"x","Heartbeat"]"#,
+            r#"[2,"x","Heartbeat",{},{}]"#,
+            r#"[2,7,"Heartbeat",{}]"#,
+            r#"[2,"x",7,{}]"#,
+            r#"[3,"x"]"#,
+            r#"[3,"x",{},{}]"#,
+            r#"[4,"x","GenericError"]"#,
+            r#"[4,"x","GenericError","d",{},{}]"#,
+            r#"[4,"x",7,"d",{}]"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Message>(text).is_err(),
+                "must refuse {text}"
+            );
+        }
     }
 
     #[test]
@@ -719,6 +970,8 @@ mod tests {
             CallErrorCode::OccurrenceConstraintViolation,
             CallErrorCode::TypeConstraintViolation,
             CallErrorCode::GenericError,
+            CallErrorCode::RpcFrameworkError,
+            CallErrorCode::MessageTypeNotSupported,
         ];
         for code in codes {
             let parsed = parse_call_error_code(code.as_str())
@@ -761,24 +1014,15 @@ mod tests {
         }
     }
 
-    /// Build the **object-form** wire text for a CALLERROR exactly as the live
-    /// transport puts it on the wire (`Message`'s untagged serialize), so the
-    /// recovery helper is exercised against a real frame rather than a
-    /// hand-shaped string.
-    fn object_form_call_error(
+    /// Build the OCPP-J wire text for a CALLERROR carrying any code string, as
+    /// a peer would send it.
+    fn wire_call_error(
         unique_id: &str,
         code: &str,
         desc: &str,
         details: serde_json::Value,
     ) -> String {
-        serde_json::to_string(&json!({
-            "0": "CALLERROR",
-            "1": unique_id,
-            "2": code,
-            "3": desc,
-            "4": details,
-        }))
-        .unwrap()
+        serde_json::to_string(&json!([4, unique_id, code, desc, details])).unwrap()
     }
 
     #[test]
@@ -787,7 +1031,7 @@ mod tests {
         // out-of-spec code (`418`). Strict `Message` decode rejects the whole
         // frame, but recovery must still surface the `unique_id` (so the pending
         // call can be rejected) and map the unknown code to `ProtocolViolation`.
-        let text = object_form_call_error("call-teapot", "418", "I'm a teapot", json!({}));
+        let text = wire_call_error("call-teapot", "418", "I'm a teapot", json!({}));
         let (unique_id, err) =
             recover_inbound_call_error(&text).expect("an unknown-code CALLERROR must be recovered");
         assert_eq!(unique_id, "call-teapot", "the correlation key must survive");
@@ -804,7 +1048,7 @@ mod tests {
         // Regression: a recognized code must still surface as the typed
         // `OcppError::CallError` with code + description + details intact — the
         // recovery path must not flatten known codes into `ProtocolViolation`.
-        let text = object_form_call_error(
+        let text = wire_call_error(
             "call-known",
             "InternalError",
             "central system unavailable",
@@ -847,16 +1091,10 @@ mod tests {
         // A CALLERROR missing its `unique_id` (or `error_code`) cannot be
         // correlated to a pending call, so recovery declines it rather than
         // fabricating a key.
-        let no_uid = serde_json::to_string(&json!({
-            "0": "CALLERROR", "2": "418", "3": "d", "4": {}
-        }))
-        .unwrap();
+        let no_uid = serde_json::to_string(&json!([4, null, "418", "d", {}])).unwrap();
         assert!(recover_inbound_call_error(&no_uid).is_none());
 
-        let no_code = serde_json::to_string(&json!({
-            "0": "CALLERROR", "1": "uid", "3": "d", "4": {}
-        }))
-        .unwrap();
+        let no_code = serde_json::to_string(&json!([4, "uid", null, "d", {}])).unwrap();
         assert!(recover_inbound_call_error(&no_code).is_none());
     }
 
@@ -864,10 +1102,7 @@ mod tests {
     fn recover_defaults_missing_description_and_details() {
         // Description/details are best-effort: a peer that omits them still gets
         // its pending call resolved, with the empty-object detail default.
-        let text = serde_json::to_string(&json!({
-            "0": "CALLERROR", "1": "uid-min", "2": "GenericError"
-        }))
-        .unwrap();
+        let text = serde_json::to_string(&json!([4, "uid-min", "GenericError"])).unwrap();
         let (unique_id, err) =
             recover_inbound_call_error(&text).expect("a minimal CALLERROR must still recover");
         assert_eq!(unique_id, "uid-min");

@@ -15,8 +15,8 @@ pub mod websocket;
 
 pub use central_system::{
     central_system_dispatcher, central_system_dispatcher_with, central_system_server,
-    central_system_server_v201, central_system_service, register_default_handlers,
-    CentralSystemConfig,
+    central_system_server_v201, central_system_service, central_system_service_dual,
+    register_default_handlers, CentralSystemConfig,
 };
 pub use central_system_v201::{
     central_system_dispatcher_v201, central_system_dispatcher_v201_with,
@@ -24,7 +24,7 @@ pub use central_system_v201::{
     register_default_handlers_v201, CentralSystemConfigV201,
 };
 pub use client::WebSocketClient;
-pub use dispatch_handler::DispatchHandler;
+pub use dispatch_handler::{DispatchHandler, VersionRouter};
 pub use error::*;
 pub use pending::{PendingCallMap, PendingGuard};
 pub use server::OcppServer;
@@ -33,7 +33,7 @@ use chrono::{DateTime, Utc};
 use ocpp_messages::Message;
 use ocpp_types::common::{MeterValue, Reason};
 use ocpp_types::v16j::ChargePointStatus;
-use ocpp_types::OcppResult;
+use ocpp_types::{OcppResult, OcppVersion};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -105,18 +105,28 @@ pub enum ConnectionState {
     Failed,
 }
 
-/// Transport event
+/// Transport event.
+///
+/// `#[non_exhaustive]`: later 1.x releases may add events (for example for a
+/// new OCPP version), so a `match` needs a wildcard arm.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum TransportEvent {
     /// Connection established.
     Connected {
         /// Id of the connection; later events for it carry the same id.
         connection_id: Uuid,
-        /// On the server ([`OcppServer`]): the **charge point id** taken from the
-        /// connect path `/ocpp/<id>` — the key to map `connection_id` to a
-        /// station, not a network address. On the client
-        /// ([`WebSocketClient`]): the URL it connected to.
+        /// The peer's network address: on the server ([`OcppServer`]) the
+        /// station's `ip:port`; on the client ([`WebSocketClient`]) the URL it
+        /// connected to.
         remote_addr: String,
+        /// On the server, the charge point id from the connect path
+        /// `/ocpp/<id>`: the key that maps `connection_id` to a station. `None`
+        /// on the client.
+        charge_point_id: Option<String>,
+        /// The OCPP version negotiated in the WebSocket handshake, when it is
+        /// one this library speaks.
+        ocpp_version: Option<OcppVersion>,
     },
     /// Connection closed (by either side, or by
     /// [`OcppServer::cleanup_idle_connections`]).
@@ -125,12 +135,6 @@ pub enum TransportEvent {
     MessageReceived {
         connection_id: Uuid,
         message: Message,
-    },
-    /// Reserved: declared for symmetry with `MessageReceived` but not emitted
-    /// by the server or the client in 1.0.
-    MessageSent {
-        connection_id: Uuid,
-        message_id: String,
     },
     /// A connected charge point reported a connector state change via
     /// `StatusNotification`.
@@ -253,13 +257,89 @@ pub enum TransportEvent {
         /// Firmware version, when the CP supplies one.
         firmware_version: Option<String>,
     },
-    /// Reserved: an asynchronous transport error. Not emitted by the server or
-    /// the client in 1.0 — failures surface as `Err` from the call that hit
-    /// them, or as a `Disconnected`.
-    Error {
-        connection_id: Option<Uuid>,
-        error: TransportError,
+    /// A 2.0.1 charge point announced itself (`BootNotification`), accepted by
+    /// the handler. The 2.0.1 twin of [`BootNotification`](Self::BootNotification),
+    /// carrying the whole typed request (station identity, modem, boot reason).
+    BootNotificationV201 {
+        /// Charge point id (the WebSocket path segment).
+        cp_id: String,
+        /// The accepted request.
+        request: Box<ocpp_messages::v201::BootNotificationRequest>,
     },
+    /// A 2.0.1 charge point reported a connector status (`StatusNotification`),
+    /// accepted by the handler. Its EVSE and connector ids and the
+    /// `connectorStatus` are in the request.
+    StatusNotificationV201 {
+        /// Charge point id (the WebSocket path segment).
+        cp_id: String,
+        /// The accepted request.
+        request: Box<ocpp_messages::v201::StatusNotificationRequest>,
+    },
+    /// A 2.0.1 charge point reported a transaction event (`TransactionEvent`:
+    /// `Started`, `Updated` or `Ended`), accepted by the handler. Carries the
+    /// whole request: `eventType`, `seqNo`, `triggerReason`, `transactionInfo`
+    /// (id, charging state, stopped reason), the `idToken`, the EVSE and the
+    /// meter values, which is what a CSMS builds sessions and CDRs from.
+    TransactionEventV201 {
+        /// Charge point id (the WebSocket path segment).
+        cp_id: String,
+        /// The accepted request.
+        request: Box<ocpp_messages::v201::TransactionEventRequest>,
+    },
+    /// A 2.0.1 charge point sent meter values outside a transaction event
+    /// (`MeterValues`), accepted by the handler.
+    MeterValuesV201 {
+        /// Charge point id (the WebSocket path segment).
+        cp_id: String,
+        /// The accepted request.
+        request: Box<ocpp_messages::v201::MeterValuesRequest>,
+    },
+}
+
+/// Who sent a message to the server: what [`OcppServer`] hands to
+/// [`MessageHandler::handle_message_from`] with every frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MessageContext {
+    /// The transport connection the message arrived on.
+    pub connection_id: Uuid,
+    /// The charge point id from the connect path `/ocpp/<id>`.
+    pub charge_point_id: String,
+    /// The WebSocket subprotocol negotiated for the session, e.g. `ocpp1.6`.
+    pub sub_protocol: String,
+    /// The OCPP version that subprotocol names, when it is one this library
+    /// speaks.
+    pub ocpp_version: Option<OcppVersion>,
+}
+
+impl MessageContext {
+    /// The context of a session: its connection, charge point and negotiated
+    /// subprotocol (the OCPP version is derived from the subprotocol).
+    pub fn new(
+        connection_id: Uuid,
+        charge_point_id: impl Into<String>,
+        sub_protocol: impl Into<String>,
+    ) -> Self {
+        let sub_protocol = sub_protocol.into();
+        Self {
+            connection_id,
+            charge_point_id: charge_point_id.into(),
+            ocpp_version: OcppVersion::from_subprotocol(&sub_protocol),
+            sub_protocol,
+        }
+    }
+
+    /// The dispatcher-level [`CallContext`](ocpp_messages::CallContext) for a
+    /// CALL with message id `unique_id` in this session.
+    pub fn call_context(&self, unique_id: impl Into<String>) -> ocpp_messages::CallContext {
+        let context = ocpp_messages::CallContext::new(unique_id)
+            .with_charge_point_id(self.charge_point_id.clone())
+            .with_connection_id(self.connection_id);
+        match self.ocpp_version {
+            Some(version) => context.with_ocpp_version(version),
+            None => context,
+        }
+    }
 }
 
 /// Transport trait for sending and receiving messages
@@ -278,11 +358,29 @@ pub trait Transport: Send + Sync {
     fn connection_id(&self) -> Uuid;
 }
 
-/// Message handler trait
+/// Message handler trait: what the server and the client hand inbound frames
+/// and transport events to.
 #[async_trait::async_trait]
 pub trait MessageHandler: Send + Sync {
-    /// Handle incoming message
+    /// Handle an inbound message and return the frame to answer with, if any.
     async fn handle_message(&self, message: Message) -> OcppResult<Option<Message>>;
+
+    /// Handle an inbound message on the server, knowing which station sent it.
+    ///
+    /// [`OcppServer`] calls this, never [`handle_message`](Self::handle_message)
+    /// directly. The default forwards to `handle_message` and drops the
+    /// context; [`DispatchHandler`] overrides it to pass the station and
+    /// version to handlers registered with
+    /// [`ActionDispatcher::on_with_context`](ocpp_messages::ActionDispatcher::on_with_context),
+    /// and [`VersionRouter`] to pick the handler for the session's version.
+    async fn handle_message_from(
+        &self,
+        message: Message,
+        context: &MessageContext,
+    ) -> OcppResult<Option<Message>> {
+        let _ = context;
+        self.handle_message(message).await
+    }
 
     /// Handle transport event
     async fn handle_event(&self, event: TransportEvent);
@@ -290,10 +388,11 @@ pub trait MessageHandler: Send + Sync {
 
 /// Connection information
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ConnectionInfo {
     /// Connection ID
     pub id: Uuid,
-    /// Remote address
+    /// The peer's network address (on the server, the station's `ip:port`).
     pub remote_addr: String,
     /// Local address
     pub local_addr: String,
@@ -303,6 +402,11 @@ pub struct ConnectionInfo {
     pub last_activity: chrono::DateTime<chrono::Utc>,
     /// Sub-protocol used
     pub sub_protocol: Option<String>,
+    /// On the server, the charge point id from the connect path.
+    pub charge_point_id: Option<String>,
+    /// The OCPP version of the negotiated subprotocol, when this library
+    /// speaks it.
+    pub ocpp_version: Option<OcppVersion>,
 }
 
 impl ConnectionInfo {
@@ -316,6 +420,8 @@ impl ConnectionInfo {
             connected_at: now,
             last_activity: now,
             sub_protocol: None,
+            charge_point_id: None,
+            ocpp_version: None,
         }
     }
 
@@ -333,145 +439,6 @@ impl ConnectionInfo {
             .signed_duration_since(self.last_activity)
             .to_std()
             .is_ok_and(|idle| idle > timeout)
-    }
-}
-
-/// Message with metadata
-#[derive(Debug, Clone)]
-pub struct MessageEnvelope {
-    /// The message
-    pub message: Message,
-    /// Message ID for tracking
-    pub id: String,
-    /// Timestamp when message was created
-    pub timestamp: chrono::DateTime<chrono::Utc>,
-    /// Priority (higher number = higher priority)
-    pub priority: u8,
-    /// Maximum retry attempts
-    pub max_retries: u32,
-    /// Current retry count
-    pub retry_count: u32,
-}
-
-impl MessageEnvelope {
-    /// Create new message envelope
-    pub fn new(message: Message) -> Self {
-        Self {
-            id: message.unique_id().to_string(),
-            message,
-            timestamp: chrono::Utc::now(),
-            priority: 0,
-            max_retries: 3,
-            retry_count: 0,
-        }
-    }
-
-    /// Create with priority
-    pub fn with_priority(message: Message, priority: u8) -> Self {
-        let mut envelope = Self::new(message);
-        envelope.priority = priority;
-        envelope
-    }
-
-    /// Increment retry count
-    pub fn retry(&mut self) -> bool {
-        if self.retry_count < self.max_retries {
-            self.retry_count += 1;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Check if message has expired
-    pub fn is_expired(&self, timeout: Duration) -> bool {
-        let now = chrono::Utc::now();
-        let age = now.signed_duration_since(self.timestamp);
-        age.num_seconds() as u64 > timeout.as_secs()
-    }
-}
-
-/// Transport statistics
-#[derive(Debug, Default, Clone)]
-pub struct TransportStats {
-    /// Total messages sent
-    pub messages_sent: u64,
-    /// Total messages received
-    pub messages_received: u64,
-    /// Total bytes sent
-    pub bytes_sent: u64,
-    /// Total bytes received
-    pub bytes_received: u64,
-    /// Connection count
-    pub connections: u64,
-    /// Error count
-    pub errors: u64,
-    /// Last reset timestamp
-    pub last_reset: Option<chrono::DateTime<chrono::Utc>>,
-}
-
-impl TransportStats {
-    /// Reset all counters
-    pub fn reset(&mut self) {
-        *self = Self {
-            last_reset: Some(chrono::Utc::now()),
-            ..Default::default()
-        };
-    }
-
-    /// Record message sent
-    pub fn record_sent(&mut self, bytes: usize) {
-        self.messages_sent += 1;
-        self.bytes_sent += bytes as u64;
-    }
-
-    /// Record message received
-    pub fn record_received(&mut self, bytes: usize) {
-        self.messages_received += 1;
-        self.bytes_received += bytes as u64;
-    }
-
-    /// Record connection
-    pub fn record_connection(&mut self) {
-        self.connections += 1;
-    }
-
-    /// Record error
-    pub fn record_error(&mut self) {
-        self.errors += 1;
-    }
-}
-
-/// Utility functions
-pub mod utils {
-    use super::*;
-
-    /// Generate connection ID
-    pub fn generate_connection_id() -> Uuid {
-        Uuid::new_v4()
-    }
-
-    /// Validate WebSocket subprotocol
-    pub fn validate_subprotocol(protocol: &str) -> bool {
-        matches!(protocol, "ocpp1.6" | "ocpp2.0" | "ocpp2.0.1")
-    }
-
-    // NOTE: charge-point-id extraction lives in exactly one place —
-    // `websocket::server::extract_charge_point_id`, the hardened, reference-
-    // faithful port (`ocpp/charge_point.py`). A second, naive copy used to live
-    // here; it returned `Some("")` for `/ocpp/` (an empty routing key), leaked
-    // query strings / fragments into the id, and rejected nested paths — a
-    // trust-boundary foot-gun that shadowed the safe version by name. It was
-    // unused in production and has been removed. Do not reintroduce it: call
-    // `websocket::server::extract_charge_point_id` instead.
-
-    /// Create WebSocket URL for charge point
-    pub fn create_websocket_url(base_url: &str, charge_point_id: &str) -> String {
-        format!(
-            "{}/ocpp/{}",
-            base_url.trim_end_matches('/'),
-            charge_point_id
-        )
     }
 }
 
@@ -508,64 +475,5 @@ mod tests {
 
         // Test idle check
         assert!(!info.is_idle(Duration::from_secs(1)));
-    }
-
-    #[test]
-    fn test_message_envelope() {
-        let message = ocpp_messages::Message::Call(
-            ocpp_messages::CallMessage::new("Test".to_string(), serde_json::json!({})).unwrap(),
-        );
-
-        let mut envelope = MessageEnvelope::new(message.clone());
-        assert_eq!(envelope.message.unique_id(), message.unique_id());
-        assert_eq!(envelope.priority, 0);
-        assert_eq!(envelope.retry_count, 0);
-
-        // Test retry
-        assert!(envelope.retry());
-        assert_eq!(envelope.retry_count, 1);
-
-        // Test priority envelope
-        let priority_envelope = MessageEnvelope::with_priority(message, 5);
-        assert_eq!(priority_envelope.priority, 5);
-    }
-
-    #[test]
-    fn test_transport_stats() {
-        let mut stats = TransportStats::default();
-
-        stats.record_sent(100);
-        assert_eq!(stats.messages_sent, 1);
-        assert_eq!(stats.bytes_sent, 100);
-
-        stats.record_received(200);
-        assert_eq!(stats.messages_received, 1);
-        assert_eq!(stats.bytes_received, 200);
-
-        stats.record_connection();
-        assert_eq!(stats.connections, 1);
-
-        stats.record_error();
-        assert_eq!(stats.errors, 1);
-
-        stats.reset();
-        assert_eq!(stats.messages_sent, 0);
-        assert!(stats.last_reset.is_some());
-    }
-
-    #[test]
-    fn test_utils() {
-        assert!(utils::validate_subprotocol("ocpp1.6"));
-        assert!(utils::validate_subprotocol("ocpp2.0"));
-        assert!(!utils::validate_subprotocol("invalid"));
-
-        assert_eq!(
-            utils::create_websocket_url("ws://localhost:8080", "CP001"),
-            "ws://localhost:8080/ocpp/CP001"
-        );
-        assert_eq!(
-            utils::create_websocket_url("ws://localhost:8080/", "CP001"),
-            "ws://localhost:8080/ocpp/CP001"
-        );
     }
 }

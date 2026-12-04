@@ -150,7 +150,13 @@ fn print_event(event: &TransportEvent) {
         TransportEvent::Connected {
             connection_id,
             remote_addr,
-        } => println!("connected     {connection_id} from {remote_addr}"),
+            charge_point_id,
+            ocpp_version,
+        } => println!(
+            "connected     {connection_id}: {} from {remote_addr} (OCPP {})",
+            charge_point_id.as_deref().unwrap_or("?"),
+            ocpp_version.map_or_else(|| "?".to_string(), |v| v.to_string())
+        ),
         TransportEvent::Disconnected {
             connection_id,
             reason,
@@ -183,10 +189,6 @@ fn print_event(event: &TransportEvent) {
                 error.unique_id
             ),
         },
-        TransportEvent::MessageSent {
-            connection_id,
-            message_id,
-        } => println!("sent          {connection_id}: message {message_id}"),
         TransportEvent::BootNotification {
             cp_id,
             vendor,
@@ -226,10 +228,23 @@ fn print_event(event: &TransportEvent) {
             "meter values  {cp_id} connector {connector_id} (tx {transaction_id:?}): {} sample(s)",
             meter_values.len()
         ),
-        TransportEvent::Error {
-            connection_id,
-            error,
-        } => eprintln!("error         {connection_id:?}: {error}"),
+        TransportEvent::TransactionEventV201 { cp_id, request } => println!(
+            "tx event      {cp_id}: {:?} #{} on transaction {} ({:?})",
+            request.event_type,
+            request.seq_no,
+            request.transaction_info.transaction_id,
+            request.trigger_reason
+        ),
+        TransportEvent::BootNotificationV201 { cp_id, request } => println!(
+            "boot          {cp_id}: {} {}",
+            request.charging_station.vendor_name, request.charging_station.model
+        ),
+        TransportEvent::StatusNotificationV201 { cp_id, request } => println!(
+            "status        {cp_id} evse {} connector {}: {:?}",
+            request.evse_id, request.connector_id, request.connector_status
+        ),
+        // `TransportEvent` is non-exhaustive: later releases may add events.
+        _ => {}
     }
 }
 

@@ -668,12 +668,6 @@ impl TransportMessageHandler for MessageHandler {
             } => {
                 debug!("Message received from {}: {:?}", connection_id, message);
             }
-            ocpp_transport::TransportEvent::MessageSent {
-                connection_id,
-                message_id,
-            } => {
-                debug!("Message sent to {}: {}", connection_id, message_id);
-            }
             // CSMS-side observability event (#47): a CP only ever sends
             // StatusNotification, so receiving one here is unexpected — log it.
             ocpp_transport::TransportEvent::StatusNotification {
@@ -732,16 +726,8 @@ impl TransportMessageHandler for MessageHandler {
                     cp_id, vendor, model
                 );
             }
-            ocpp_transport::TransportEvent::Error {
-                connection_id,
-                error,
-            } => {
-                error!(
-                    "Transport error on {:?}: {}",
-                    connection_id.unwrap_or_default(),
-                    error
-                );
-            }
+            // CSMS-side events (and any added later) do not reach a charge point.
+            _ => {}
         }
     }
 }

@@ -14,14 +14,15 @@
 //! frames are responses to CSMS-initiated CALLs and are correlated by the
 //! pending-call map (tracked in #30); they are intentionally ignored.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use ocpp_messages::{ActionDispatcher, Message};
-use ocpp_types::OcppResult;
+use ocpp_messages::{ActionDispatcher, CallContext, Message};
+use ocpp_types::{OcppError, OcppResult, OcppVersion};
 
 use crate::server::build_call_error;
-use crate::{MessageHandler, TransportEvent};
+use crate::{MessageContext, MessageHandler, TransportEvent};
 
 /// A [`MessageHandler`] that routes incoming `CALL`s through an
 /// [`ActionDispatcher`].
@@ -61,19 +62,30 @@ impl DispatchHandler {
     }
 }
 
-#[async_trait]
-impl MessageHandler for DispatchHandler {
-    async fn handle_message(&self, message: Message) -> OcppResult<Option<Message>> {
+impl DispatchHandler {
+    async fn dispatch_call(
+        &self,
+        message: Message,
+        context: Option<&MessageContext>,
+    ) -> OcppResult<Option<Message>> {
         match message {
             Message::Call(call) => {
                 let unique_id = call.unique_id.clone();
+                let call_context = match context {
+                    Some(context) => context.call_context(unique_id.clone()),
+                    None => CallContext::new(unique_id.clone()),
+                };
                 // Thread the routing dispatcher's negotiated OCPP version into the
                 // CALLERROR builder so an unrouted-action `NotSupported` cause
                 // embeds it byte-exactly (`… not supported by OCPP1.6.`), matching
                 // the reference's `_raise_key_error` (issue #404). `None` for a
                 // version-generic dispatcher keeps the version-agnostic fallback.
                 let ocpp_version = self.dispatcher.ocpp_version();
-                let response = match self.dispatcher.dispatch(&call).await {
+                let response = match self
+                    .dispatcher
+                    .dispatch_with_context(&call, call_context)
+                    .await
+                {
                     Ok(payload) => Message::call_result(unique_id.clone(), payload)
                         // Serialising a handler's own response should never fail;
                         // if it somehow does, surface a CALLERROR rather than
@@ -89,8 +101,108 @@ impl MessageHandler for DispatchHandler {
             _ => Ok(None),
         }
     }
+}
+
+#[async_trait]
+impl MessageHandler for DispatchHandler {
+    async fn handle_message(&self, message: Message) -> OcppResult<Option<Message>> {
+        self.dispatch_call(message, None).await
+    }
+
+    async fn handle_message_from(
+        &self,
+        message: Message,
+        context: &MessageContext,
+    ) -> OcppResult<Option<Message>> {
+        self.dispatch_call(message, Some(context)).await
+    }
 
     async fn handle_event(&self, _event: TransportEvent) {}
+}
+
+/// A [`MessageHandler`] that serves several OCPP versions on one listener: it
+/// hands each frame to the handler registered for the version negotiated with
+/// the sending station.
+///
+/// OCPP 1.6J and 2.0.1 share most action names (`BootNotification`,
+/// `Heartbeat`, `StatusNotification`, ...) with different payloads, so one
+/// dispatcher cannot serve both: each version needs its own handlers and its
+/// own schema validator. Build one handler per version (usually a
+/// [`DispatchHandler`]) and route between them:
+///
+/// ```ignore
+/// let router = VersionRouter::new()
+///     .route(OcppVersion::V16J, Arc::new(DispatchHandler::new(Arc::new(v16))))
+///     .route(OcppVersion::V201, Arc::new(DispatchHandler::new(Arc::new(v201))));
+/// ```
+///
+/// [`central_system_service_dual`](crate::central_system_service_dual) builds
+/// this for the built-in CSMS handler sets. A frame from a session whose
+/// version has no handler (or whose subprotocol this library does not speak)
+/// is answered with a `NotSupported` CALLERROR. Transport events go to every
+/// routed handler.
+#[derive(Default, Clone)]
+pub struct VersionRouter {
+    handlers: HashMap<OcppVersion, Arc<dyn MessageHandler>>,
+}
+
+impl VersionRouter {
+    /// A router with no versions.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Route sessions of `version` to `handler` (replacing an earlier one).
+    #[must_use]
+    pub fn route(mut self, version: OcppVersion, handler: Arc<dyn MessageHandler>) -> Self {
+        self.handlers.insert(version, handler);
+        self
+    }
+
+    /// The versions this router serves.
+    pub fn versions(&self) -> impl Iterator<Item = OcppVersion> + '_ {
+        self.handlers.keys().copied()
+    }
+
+    fn unsupported(message: &Message, sub_protocol: &str) -> OcppResult<Option<Message>> {
+        match message {
+            Message::Call(call) => Ok(Some(build_call_error(
+                &call.unique_id,
+                &OcppError::NotSupported {
+                    feature: format!("{} over {}", call.action, sub_protocol),
+                },
+                None,
+            ))),
+            _ => Ok(None),
+        }
+    }
+}
+
+#[async_trait]
+impl MessageHandler for VersionRouter {
+    /// Without a session there is no version to route by: a CALL is answered
+    /// `NotSupported`. The server always calls
+    /// [`handle_message_from`](MessageHandler::handle_message_from).
+    async fn handle_message(&self, message: Message) -> OcppResult<Option<Message>> {
+        Self::unsupported(&message, "an unknown OCPP version")
+    }
+
+    async fn handle_message_from(
+        &self,
+        message: Message,
+        context: &MessageContext,
+    ) -> OcppResult<Option<Message>> {
+        match context.ocpp_version.and_then(|v| self.handlers.get(&v)) {
+            Some(handler) => handler.handle_message_from(message, context).await,
+            None => Self::unsupported(&message, &context.sub_protocol),
+        }
+    }
+
+    async fn handle_event(&self, event: TransportEvent) {
+        for handler in self.handlers.values() {
+            handler.handle_event(event.clone()).await;
+        }
+    }
 }
 
 #[cfg(test)]

@@ -276,6 +276,14 @@ pub enum CallErrorCode {
 
     /// Any other error not covered by the above
     GenericError,
+
+    /// **OCPP 2.0.1**: the content of the frame is not a valid RPC request,
+    /// for example its MessageId could not be read (part 4, section 4.3).
+    RpcFrameworkError,
+
+    /// **OCPP 2.0.1**: a frame arrived with a MessageTypeId this
+    /// implementation does not support (part 4, section 4.3).
+    MessageTypeNotSupported,
 }
 
 impl std::error::Error for CallErrorCode {}
@@ -301,6 +309,8 @@ impl std::fmt::Display for CallErrorCode {
             }
             CallErrorCode::TypeConstraintViolation => write!(f, "Type constraint violation"),
             CallErrorCode::GenericError => write!(f, "Generic error"),
+            CallErrorCode::RpcFrameworkError => write!(f, "RPC framework error"),
+            CallErrorCode::MessageTypeNotSupported => write!(f, "Message type not supported"),
         }
     }
 }
@@ -321,6 +331,8 @@ impl CallErrorCode {
             CallErrorCode::OccurrenceConstraintViolation => "OccurrenceConstraintViolation",
             CallErrorCode::TypeConstraintViolation => "TypeConstraintViolation",
             CallErrorCode::GenericError => "GenericError",
+            CallErrorCode::RpcFrameworkError => "RpcFrameworkError",
+            CallErrorCode::MessageTypeNotSupported => "MessageTypeNotSupported",
         }
     }
 
@@ -380,6 +392,15 @@ impl CallErrorCode {
                  violates data type constraints (e.g. \u{201c}somestring\u{201d}: 12)"
             }
             CallErrorCode::GenericError => "Any other error not all other OCPP defined errors",
+            // OCPP 2.0.1 part 4, table "Valid Error Codes".
+            CallErrorCode::RpcFrameworkError => {
+                "Content of the call is not a valid RPC Request, for example: MessageId could \
+                 not be read."
+            }
+            CallErrorCode::MessageTypeNotSupported => {
+                "A message with an Message Type Number received that is not supported by this \
+                 implementation."
+            }
         }
     }
 }

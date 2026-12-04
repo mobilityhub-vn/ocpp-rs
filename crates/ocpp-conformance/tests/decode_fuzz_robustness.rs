@@ -127,7 +127,7 @@ fn assert_decode_is_safe(bytes: &[u8]) -> Result<(), TestCaseError> {
 
 /// A recursive `serde_json::Value` strategy — leaves plus bounded arrays/objects
 /// — so the sweep exercises the structural-validation path (frame-shaped arrays,
-/// object-form frames, nesting) beyond what raw random bytes reach, which are
+/// objects that are not frames, nesting) beyond what raw random bytes reach, which are
 /// almost always rejected at the JSON-parse step.
 fn arb_json() -> impl Strategy<Value = Value> {
     let leaf = prop_oneof![

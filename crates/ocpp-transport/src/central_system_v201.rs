@@ -13,13 +13,18 @@
 //! | `Heartbeat` | `currentTime` |
 //! | `StatusNotification` | empty `{}` |
 //! | `TransactionEvent` | empty `{}` (acknowledge; no cost/authorization policy) |
+//! | `MeterValues`, `FirmwareStatusNotification`, `PublishFirmwareStatusNotification`, `LogStatusNotification`, `SecurityEventNotification` | empty `{}` (acknowledge) |
+//! | `NotifyEvent`, `NotifyReport`, `NotifyMonitoringReport`, `NotifyDisplayMessages`, `NotifyCustomerInformation`, `ReportChargingProfiles`, `ReservationStatusUpdate`, `NotifyChargingLimit`, `ClearedChargingLimit` | empty `{}` (acknowledge) |
+//! | `NotifyEVChargingSchedule` | `Accepted` |
+//! | `DataTransfer` | `UnknownVendorId`, the spec answer of a CSMS that knows no vendor extension |
 //!
-//! `Authorize` and the device-model / remote-command families are intentionally
-//! **out of scope**: they encode authorization and provisioning policy, which is
-//! decided per-deployment rather than baked into a default responder. This
-//! module is strictly the boot-time + transaction-acknowledgement lifecycle that
-//! lets a station connect, boot, heartbeat, and report a transaction against a
-//! stock CSMS.
+//! The notifications and reports carry nothing to decide, so a stock CSMS
+//! acknowledges them, and a station's `GetBaseReport`/`GetLog`/firmware flows
+//! complete against it. `Authorize`, `SignCertificate`, `GetCertificateStatus`,
+//! `Get15118EVCertificate` and `NotifyEVChargingNeeds` have **no** default: they
+//! encode authorization, certificate and charging policy, which each deployment
+//! decides. Register them in the `customize` step of
+//! [`central_system_service_v201`].
 //!
 //! Only the version-specific handler closures differ from the 1.6J builder; the
 //! [`ActionDispatcher`] / [`DispatchHandler`] / [`SchemaValidator`] machinery is
@@ -33,12 +38,26 @@ use std::sync::Arc;
 
 use chrono::{SecondsFormat, Utc};
 use ocpp_messages::v201::{
-    BootNotificationRequest, BootNotificationResponse, HeartbeatRequest, HeartbeatResponse,
-    StatusNotificationRequest, StatusNotificationResponse, TransactionEventRequest,
-    TransactionEventResponse,
+    BootNotificationRequest, BootNotificationResponse, ClearedChargingLimitRequest,
+    ClearedChargingLimitResponse, DataTransferRequest, DataTransferResponse,
+    FirmwareStatusNotificationRequest, FirmwareStatusNotificationResponse, HeartbeatRequest,
+    HeartbeatResponse, LogStatusNotificationRequest, LogStatusNotificationResponse,
+    MeterValuesRequest, MeterValuesResponse, NotifyChargingLimitRequest,
+    NotifyChargingLimitResponse, NotifyCustomerInformationRequest,
+    NotifyCustomerInformationResponse, NotifyDisplayMessagesRequest, NotifyDisplayMessagesResponse,
+    NotifyEVChargingScheduleRequest, NotifyEVChargingScheduleResponse, NotifyEventRequest,
+    NotifyEventResponse, NotifyMonitoringReportRequest, NotifyMonitoringReportResponse,
+    NotifyReportRequest, NotifyReportResponse, PublishFirmwareStatusNotificationRequest,
+    PublishFirmwareStatusNotificationResponse, ReportChargingProfilesRequest,
+    ReportChargingProfilesResponse, ReservationStatusUpdateRequest,
+    ReservationStatusUpdateResponse, SecurityEventNotificationRequest,
+    SecurityEventNotificationResponse, StatusNotificationRequest, StatusNotificationResponse,
+    TransactionEventRequest, TransactionEventResponse,
 };
 use ocpp_messages::{ActionDispatcher, SchemaValidator};
-use ocpp_types::v201::RegistrationStatusEnumType;
+use ocpp_types::v201::{
+    DataTransferStatusEnumType, GenericStatusEnumType, RegistrationStatusEnumType,
+};
 use tokio::sync::mpsc;
 
 use crate::server::OcppServer;
@@ -208,6 +227,62 @@ pub fn register_default_handlers_v201(
     // is deployment-specific. Mirrors the reference example's `@on` default.
     dispatcher
         .on(|_req: TransactionEventRequest| async move { Ok(TransactionEventResponse::default()) });
+
+    // Notifications and reports: nothing to decide, so acknowledge.
+    dispatcher.on(|_req: MeterValuesRequest| async move { Ok(MeterValuesResponse::default()) });
+    dispatcher.on(|_req: FirmwareStatusNotificationRequest| async move {
+        Ok(FirmwareStatusNotificationResponse::default())
+    });
+    dispatcher.on(
+        |_req: PublishFirmwareStatusNotificationRequest| async move {
+            Ok(PublishFirmwareStatusNotificationResponse::default())
+        },
+    );
+    dispatcher.on(|_req: LogStatusNotificationRequest| async move {
+        Ok(LogStatusNotificationResponse::default())
+    });
+    dispatcher.on(|_req: SecurityEventNotificationRequest| async move {
+        Ok(SecurityEventNotificationResponse::default())
+    });
+    dispatcher.on(|_req: NotifyEventRequest| async move { Ok(NotifyEventResponse::default()) });
+    dispatcher.on(|_req: NotifyReportRequest| async move { Ok(NotifyReportResponse::default()) });
+    dispatcher.on(|_req: NotifyMonitoringReportRequest| async move {
+        Ok(NotifyMonitoringReportResponse::default())
+    });
+    dispatcher.on(|_req: NotifyDisplayMessagesRequest| async move {
+        Ok(NotifyDisplayMessagesResponse::default())
+    });
+    dispatcher.on(|_req: NotifyCustomerInformationRequest| async move {
+        Ok(NotifyCustomerInformationResponse::default())
+    });
+    dispatcher.on(|_req: ReportChargingProfilesRequest| async move {
+        Ok(ReportChargingProfilesResponse::default())
+    });
+    dispatcher.on(|_req: ReservationStatusUpdateRequest| async move {
+        Ok(ReservationStatusUpdateResponse::default())
+    });
+    dispatcher.on(|_req: NotifyChargingLimitRequest| async move {
+        Ok(NotifyChargingLimitResponse::default())
+    });
+    dispatcher.on(|_req: ClearedChargingLimitRequest| async move {
+        Ok(ClearedChargingLimitResponse::default())
+    });
+    dispatcher.on(|_req: NotifyEVChargingScheduleRequest| async move {
+        Ok(NotifyEVChargingScheduleResponse {
+            status: GenericStatusEnumType::Accepted,
+            status_info: None,
+            custom_data: None,
+        })
+    });
+    // A CSMS that knows no vendor extension answers `UnknownVendorId`.
+    dispatcher.on(|_req: DataTransferRequest| async move {
+        Ok(DataTransferResponse {
+            status: DataTransferStatusEnumType::UnknownVendorId,
+            status_info: None,
+            data: None,
+            custom_data: None,
+        })
+    });
 }
 
 #[cfg(test)]
@@ -364,17 +439,50 @@ mod tests {
         );
     }
 
+    /// The default 2.0.1 set: the lifecycle four plus every CP-initiated
+    /// notification or report, so a stock CSMS completes a station's report,
+    /// log and firmware flows.
+    const DEFAULT_ACTIONS_V201: [&str; 20] = [
+        "BootNotification",
+        "Heartbeat",
+        "StatusNotification",
+        "TransactionEvent",
+        "MeterValues",
+        "FirmwareStatusNotification",
+        "PublishFirmwareStatusNotification",
+        "LogStatusNotification",
+        "SecurityEventNotification",
+        "NotifyEvent",
+        "NotifyReport",
+        "NotifyMonitoringReport",
+        "NotifyDisplayMessages",
+        "NotifyCustomerInformation",
+        "ReportChargingProfiles",
+        "ReservationStatusUpdate",
+        "NotifyChargingLimit",
+        "ClearedChargingLimit",
+        "NotifyEVChargingSchedule",
+        "DataTransfer",
+    ];
+
     #[tokio::test]
-    async fn builder_registers_exactly_the_lifecycle_four() {
+    async fn builder_registers_the_lifecycle_and_the_notification_acks() {
         let d = central_system_dispatcher_v201();
-        assert!(d.has_handler("BootNotification"));
-        assert!(d.has_handler("Heartbeat"));
-        assert!(d.has_handler("StatusNotification"));
-        assert!(d.has_handler("TransactionEvent"));
-        // Authorization / device-model actions are intentionally absent.
-        assert!(!d.has_handler("Authorize"));
-        assert!(!d.has_handler("SetVariables"));
-        assert_eq!(d.handler_count(), 4);
+        for action in DEFAULT_ACTIONS_V201 {
+            assert!(d.has_handler(action), "{action}");
+        }
+        // Authorization, certificate and charging-needs policy is the host's.
+        for action in [
+            "Authorize",
+            "SignCertificate",
+            "GetCertificateStatus",
+            "Get15118EVCertificate",
+            "NotifyEVChargingNeeds",
+            "SetVariables",
+        ] {
+            assert!(!d.has_handler(action), "{action}");
+        }
+        assert_eq!(d.handler_count(), DEFAULT_ACTIONS_V201.len());
     }
 
     #[tokio::test]
@@ -417,6 +525,6 @@ mod tests {
         let handler = central_system_handler_v201();
         let d = handler.dispatcher();
         assert!(d.has_validator());
-        assert_eq!(d.handler_count(), 4);
+        assert_eq!(d.handler_count(), DEFAULT_ACTIONS_V201.len());
     }
 }

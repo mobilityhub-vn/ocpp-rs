@@ -13,7 +13,7 @@ pub mod v16j;
 pub mod v201;
 pub mod validation;
 
-pub use dispatcher::ActionDispatcher;
+pub use dispatcher::{ActionDispatcher, CallContext};
 pub use ocpp_types::{CallErrorMessage, CallMessage, CallResultMessage, Message, MessageType};
 use ocpp_types::{OcppError, OcppResult};
 pub use schema_validation::SchemaValidator;

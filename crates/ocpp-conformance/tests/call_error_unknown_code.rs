@@ -35,7 +35,7 @@
 //! recovered `unique_id`. [`resolve_like_call`] reproduces the await-half of
 //! `ChargePoint::call()` / `OcppServer::call()` verbatim, so each test drives the
 //! same resolution logic the real endpoints use. The wire text is built as the
-//! live transport serializes it (object-form `Message`), so the tolerant recovery
+//! OCPP-J array a peer sends, so the tolerant recovery
 //! is exercised against a real frame.
 
 use ocpp_transport::PendingCallMap;
@@ -63,17 +63,10 @@ async fn resolve_like_call(
         })?
 }
 
-/// Object-form CALLERROR wire text, exactly as the live transport serializes a
-/// `Message::CallError` (`{"0":"CALLERROR","1":…,"2":code,"3":desc,"4":details}`).
+/// OCPP-J CALLERROR wire text, `[4, uniqueId, errorCode, errorDescription,
+/// errorDetails]`, with any code string a peer might send.
 fn wire_call_error(unique_id: &str, code: &str, desc: &str, details: Value) -> String {
-    serde_json::to_string(&json!({
-        "0": "CALLERROR",
-        "1": unique_id,
-        "2": code,
-        "3": desc,
-        "4": details,
-    }))
-    .unwrap()
+    serde_json::to_string(&json!([4, unique_id, code, desc, details])).unwrap()
 }
 
 /// Reproduce the transport recv loop's new fallback: an undecodable inbound frame

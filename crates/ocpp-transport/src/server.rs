@@ -3,12 +3,13 @@
 use crate::{
     error::{TransportError, TransportResult},
     pending::PendingCallMap,
-    ConnectionInfo, ConnectionState, MessageHandler, TransportConfig, TransportEvent,
+    ConnectionInfo, ConnectionState, MessageContext, MessageHandler, TransportConfig,
+    TransportEvent,
 };
 use axum::{
     extract::{
         ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
-        Path, State,
+        ConnectInfo, Path, State,
     },
     http::{HeaderMap, StatusCode},
     response::Response,
@@ -35,9 +36,10 @@ use ocpp_types::v16j::{
     ResetType, TriggerMessageStatus, UnlockStatus, UpdateStatus, UpdateType,
 };
 use ocpp_types::{
-    recover_inbound_call_error, CallErrorCode, DateTime, OcppError, OcppResult, SchemaKeyword, Utc,
+    recover_inbound_call_error, CallErrorCode, DateTime, OcppError, OcppResult, OcppVersion,
+    SchemaKeyword, Utc,
 };
-use std::{net::SocketAddr, sync::Arc};
+use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 use tokio::{sync::mpsc, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -64,6 +66,9 @@ struct CpHandle {
     outbound: mpsc::UnboundedSender<WsMessage>,
     /// In-flight CALL correlation map for CALLs the *server* initiated to this CP.
     pending: Arc<PendingCallMap>,
+    /// The OCPP version negotiated for this session, when it is one this
+    /// library speaks. Selects the validator [`OcppServer::call`] applies.
+    ocpp_version: Option<OcppVersion>,
 }
 
 /// State shared across all per-CP axum handler invocations.
@@ -100,7 +105,7 @@ pub struct OcppServer {
     /// [`ChargePoint::call`](../../ocpp_cp/struct.ChargePoint.html) and the
     /// reference's side-agnostic `charge_point.py::call`. `None` (the default)
     /// is the analog of the reference's `skip_schema_validation=True`.
-    validator: Option<Arc<SchemaValidator>>,
+    validators: HashMap<OcppVersion, Arc<SchemaValidator>>,
 }
 
 impl OcppServer {
@@ -122,7 +127,7 @@ impl OcppServer {
             message_handler,
             serve_handle: None,
             local_addr: None,
-            validator: None,
+            validators: HashMap::new(),
         };
         (server, event_rx)
     }
@@ -134,9 +139,13 @@ impl OcppServer {
     ///
     /// Opt-in (rather than a hard-wired `v16j()` default) because
     /// [`call`](Self::call) is version-generic: the caller supplies the
-    /// validator matching the OCPP version they speak — e.g.
-    /// `SchemaValidator::v16j()` for 1.6J or `SchemaValidator::v201()` for
-    /// 2.0.1. An unknown action for the attached validator surfaces as
+    /// validator for each OCPP version the server speaks —
+    /// `SchemaValidator::v16j()` for 1.6J, `SchemaValidator::v201()` for 2.0.1,
+    /// or one of each for a listener that serves both. A validator is kept per
+    /// version (attaching a second one for the same version replaces the
+    /// first), and `call` applies the one matching the version negotiated with
+    /// the addressed station; a station whose version has no validator is not
+    /// validated. An unknown action for that version surfaces as
     /// [`OcppError::NotSupported`] (same as the CP side).
     ///
     /// ```ignore
@@ -145,8 +154,20 @@ impl OcppServer {
     /// ```
     #[must_use]
     pub fn with_validator(mut self, validator: Arc<SchemaValidator>) -> Self {
-        self.validator = Some(validator);
+        self.validators.insert(validator.ocpp_version(), validator);
         self
+    }
+
+    /// The validator for a session of `version`. With no version known (the
+    /// station is not connected), the only attached validator, if there is
+    /// exactly one, so a single-version server still validates before it
+    /// reports `CpNotConnected`.
+    fn validator_for(&self, version: Option<OcppVersion>) -> Option<Arc<SchemaValidator>> {
+        match version {
+            Some(version) => self.validators.get(&version).cloned(),
+            None if self.validators.len() == 1 => self.validators.values().next().cloned(),
+            None => None,
+        }
     }
 
     /// Bind to `bind_addr` and start accepting WebSocket connections.
@@ -182,6 +203,7 @@ impl OcppServer {
         info!("OCPP server listening on {}", local_addr);
 
         let handle = tokio::spawn(async move {
+            let app = app.into_make_service_with_connect_info::<SocketAddr>();
             if let Err(e) = axum::serve(listener, app).await {
                 error!("OCPP server error: {}", e);
             }
@@ -289,20 +311,21 @@ impl OcppServer {
         //    check means a schema-invalid request surfaces as `SchemaViolation`
         //    regardless of link state, matching the reference's
         //    validate-before-`_send` ordering.
+        //    The validator is the one for the station's negotiated version, so
+        //    the routing handle is looked up first (without failing yet).
         let payload = serde_json::to_value(&request).map_err(OcppError::from)?;
-        if let Some(validator) = &self.validator {
+        // Clone the handle out so no DashMap guard is held across the awaits
+        // below (which could deadlock writers).
+        let handle = self.cp_handles.get(cp_id).map(|h| h.clone());
+        let validator = self.validator_for(handle.as_ref().and_then(|h| h.ocpp_version));
+        if let Some(validator) = &validator {
             validator.validate_call(Req::ACTION_NAME, &payload)?;
         }
 
-        // 1. Resolve the routing handle. Clone it out so we don't hold a DashMap
-        //    guard across the await points below (which could deadlock writers).
-        let handle = self
-            .cp_handles
-            .get(cp_id)
-            .map(|h| h.clone())
-            .ok_or_else(|| OcppError::CpNotConnected {
-                cp_id: cp_id.to_string(),
-            })?;
+        // 1. The routing handle must exist: the station is connected.
+        let handle = handle.ok_or_else(|| OcppError::CpNotConnected {
+            cp_id: cp_id.to_string(),
+        })?;
 
         let unique_id = Uuid::new_v4().to_string();
 
@@ -366,7 +389,7 @@ impl OcppServer {
         // under the schema's `additionalProperties: false` (serde ignores
         // unknown fields) — is rejected explicitly rather than silently
         // accepted.
-        if let Some(validator) = &self.validator {
+        if let Some(validator) = &validator {
             validator.validate_call_result(Req::ACTION_NAME, &payload)?;
         }
 
@@ -907,6 +930,7 @@ async fn ws_handler(
     ws: WebSocketUpgrade,
     Path(charge_point_id): Path<String>,
     State(state): State<Arc<ServerState>>,
+    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
     // The connect path is an attacker-influenceable trust boundary: whatever we
@@ -948,9 +972,15 @@ async fn ws_handler(
         return Err(StatusCode::BAD_REQUEST);
     };
 
+    let peer_addr = peer.map_or_else(
+        || "unknown".to_string(),
+        |ConnectInfo(addr)| addr.to_string(),
+    );
     Ok(ws
         .protocols([sub_protocol.clone()])
-        .on_upgrade(move |socket| handle_cp_socket(socket, charge_point_id, sub_protocol, state)))
+        .on_upgrade(move |socket| {
+            handle_cp_socket(socket, charge_point_id, sub_protocol, peer_addr, state)
+        }))
 }
 
 /// Choose the WebSocket subprotocol to answer an incoming CSMS handshake with.
@@ -984,23 +1014,60 @@ fn negotiate_subprotocol(header: Option<&str>, supported: &[String]) -> Option<S
         .cloned()
 }
 
-/// Classify an incoming text frame into a typed [`Message`].
+/// Decode an incoming OCPP-J text frame into a typed [`Message`].
 ///
-/// The wire enum is `#[serde(untagged)]` and — because `MessageType` serialises
-/// as an UPPERCASE string and `CallMessage` accepts any type tag — a CALLERROR
-/// `["CALLERROR", id, code, desc, details]` would otherwise be mis-decoded as a
-/// CALL. We disambiguate on the message-type discriminator (field `"0"`) so a
-/// CP's CALLERROR response is correctly routed to the pending-call map instead
-/// of being dispatched as an inbound request.
+/// [`Message`]'s decode dispatches on the MessageTypeId, so a CP's CALLERROR
+/// response is routed to the pending-call map and never dispatched as an
+/// inbound request.
 fn classify_frame(text: &str) -> Option<Message> {
+    serde_json::from_str(text).ok()
+}
+
+/// The CALLERROR that answers an inbound frame which did not decode, when the
+/// frame still carries a readable MessageId to answer to.
+///
+/// | Frame | OCPP 2.0.1 | OCPP 1.6J |
+/// |---|---|---|
+/// | unknown MessageTypeId | `MessageTypeNotSupported` | `GenericError` |
+/// | a CALL (MessageTypeId 2) of the wrong shape | `RpcFrameworkError` | `FormationViolation` |
+///
+/// 2.0.1 names both codes (part 4, section 4.3); 1.6J has neither, so its
+/// closest codes are used. A malformed CALLRESULT or CALLERROR is never
+/// answered: answering a response would start an exchange of errors between
+/// the two sides. Text that is not a JSON array with a string MessageId gets
+/// no answer either, as there is nothing to correlate it with.
+pub(crate) fn reply_to_undecodable_frame(
+    text: &str,
+    ocpp_version: Option<OcppVersion>,
+) -> Option<Message> {
     let value: serde_json::Value = serde_json::from_str(text).ok()?;
-    match value.get("0").and_then(|t| t.as_str()) {
-        Some("CALLERROR") => serde_json::from_value(value).ok().map(Message::CallError),
-        Some("CALLRESULT") => serde_json::from_value(value).ok().map(Message::CallResult),
-        Some("CALL") => serde_json::from_value(value).ok().map(Message::Call),
-        // Unknown/absent discriminator: fall back to best-effort untagged decode.
-        _ => serde_json::from_str(text).ok(),
-    }
+    let elements = value.as_array()?;
+    let unique_id = elements.get(1)?.as_str()?.to_string();
+    let v201 = ocpp_version == Some(OcppVersion::V201);
+    let (code, description) = match elements.first()?.as_u64() {
+        Some(2) => {
+            let code = if v201 {
+                CallErrorCode::RpcFrameworkError
+            } else {
+                CallErrorCode::FormationViolation
+            };
+            (
+                code,
+                "CALL frame is not [2, uniqueId, action, payload]".to_string(),
+            )
+        }
+        Some(3) | Some(4) => return None,
+        other => {
+            let code = if v201 {
+                CallErrorCode::MessageTypeNotSupported
+            } else {
+                CallErrorCode::GenericError
+            };
+            let type_id = other.map_or_else(|| elements[0].to_string(), |n| n.to_string());
+            (code, format!("MessageTypeId {type_id} is not supported"))
+        }
+    };
+    Some(Message::call_error(unique_id, code, description, None))
 }
 
 /// Per-charge-point send/receive loop.
@@ -1021,14 +1088,21 @@ async fn handle_cp_socket(
     socket: WebSocket,
     charge_point_id: String,
     sub_protocol: String,
+    peer_addr: String,
     state: Arc<ServerState>,
 ) {
-    let mut info = ConnectionInfo::new(charge_point_id.clone(), "csms".to_string());
+    let ocpp_version = OcppVersion::from_subprotocol(&sub_protocol);
+    let mut info = ConnectionInfo::new(peer_addr.clone(), "csms".to_string());
     // Record the *negotiated* subprotocol (e.g. `ocpp2.0.1` for a 2.0.1
     // station), not a hardcoded `ocpp1.6`, so `ConnectionInfo::sub_protocol`
     // reflects the version this session actually speaks.
-    info.sub_protocol = Some(sub_protocol);
+    info.sub_protocol = Some(sub_protocol.clone());
+    info.charge_point_id = Some(charge_point_id.clone());
+    info.ocpp_version = ocpp_version;
     let connection_id = info.id;
+    // Handed to the message handler with every CALL, so it can answer each
+    // station for itself.
+    let context = MessageContext::new(connection_id, charge_point_id.clone(), sub_protocol);
 
     // Outbound channel: `OcppServer::call` pushes CALL frames here; this loop
     // drains them to the sink. Pending map: correlates the CP's responses.
@@ -1044,11 +1118,14 @@ async fn handle_cp_socket(
             connection_id,
             outbound: out_tx,
             pending: Arc::clone(&pending),
+            ocpp_version,
         },
     );
     let _ = state.event_tx.send(TransportEvent::Connected {
         connection_id,
-        remote_addr: charge_point_id.clone(),
+        remote_addr: peer_addr,
+        charge_point_id: Some(charge_point_id.clone()),
+        ocpp_version,
     });
     info!(
         "ChargePoint '{}' connected (id={})",
@@ -1109,32 +1186,14 @@ async fn handle_cp_socket(
                 match classify_frame(&text) {
                     Some(Message::Call(call)) => {
                         let unique_id = call.unique_id.clone();
-                        // `StatusNotification` is the one inbound action the CSMS
-                        // surfaces as a *semantic* event (#47). The `cp_id` lives
+                        // Actions the CSMS also surfaces as typed events (#47,
+                        // #66, #345, and their 2.0.1 twins). The `cp_id` lives
                         // here at the connection layer, not in the payload the
-                        // dispatcher sees, so we snapshot the payload before
-                        // wrapping the frame and emit the event only after the
-                        // handler accepts it (below) — keeping the empty CALLRESULT
-                        // and avoiding an event for a frame the CSMS rejects.
-                        let status_payload = (call.action
-                            == StatusNotificationRequest::ACTION_NAME)
-                            .then(|| call.payload.clone());
-                        // Snapshot Start/StopTransaction requests the same way:
-                        // the transaction-lifecycle events (#66) need the request
-                        // fields, and — for StartTransaction — the CSMS-assigned
-                        // `transactionId` from the *response*, so we emit only
-                        // after an accepted CALLRESULT (below).
-                        let txn_request = (call.action == StartTransactionRequest::ACTION_NAME
-                            || call.action == StopTransactionRequest::ACTION_NAME)
-                            .then(|| (call.action.clone(), call.payload.clone()));
-                        // Snapshot BootNotification / MeterValues the same way
-                        // (#345): both carry all their event fields in the
-                        // *request*, but — like the transaction events — we emit
-                        // only on an accepted CALLRESULT so a refused CALL
-                        // surfaces nothing.
-                        let lifecycle_request = (call.action
-                            == BootNotificationRequest::ACTION_NAME
-                            || call.action == MeterValuesRequest::ACTION_NAME)
+                        // dispatcher sees, so the request is snapshotted before
+                        // the frame is handed over, and the event is emitted only
+                        // after the handler *accepted* the CALL (a CALLRESULT,
+                        // never a CALLERROR), so a refused CALL surfaces nothing.
+                        let event_request = has_typed_event(ocpp_version, &call.action)
                             .then(|| (call.action.clone(), call.payload.clone()));
                         let msg = Message::Call(call);
 
@@ -1143,66 +1202,21 @@ async fn handle_cp_socket(
                             message: msg.clone(),
                         });
 
-                        let dispatch_result = state.message_handler.handle_message(msg).await;
+                        let dispatch_result = state
+                            .message_handler
+                            .handle_message_from(msg, &context)
+                            .await;
 
-                        // Emit the connector-state event for an accepted
-                        // StatusNotification. Deserialization (which validates the
-                        // status/error enums) doubles as a guard against emitting
-                        // for a malformed payload the dispatcher would also reject.
-                        if dispatch_result.is_ok() {
-                            if let Some(payload) = status_payload {
-                                match serde_json::from_value::<StatusNotificationRequest>(payload) {
-                                    Ok(req) => {
-                                        info!(
-                                            "ChargePoint '{}' connector {} -> {:?}",
-                                            charge_point_id, req.connector_id, req.status
-                                        );
-                                        let _ = state.event_tx.send(
-                                            TransportEvent::StatusNotification {
-                                                cp_id: charge_point_id.clone(),
-                                                connector_id: req.connector_id,
-                                                status: req.status,
-                                            },
-                                        );
-                                    }
-                                    Err(e) => warn!(
-                                        "Accepted StatusNotification from '{}' failed to decode for event: {}",
-                                        charge_point_id, e
-                                    ),
-                                }
-                            }
-                        }
-
-                        // Transaction-lifecycle events (#66): emit only when the
-                        // handler *accepted* the CALL (a real CALLRESULT, not a
-                        // CALLERROR), reading the CSMS-assigned `transactionId`
-                        // out of the StartTransaction response. A rejected CALL —
-                        // which comes back as `Ok(Some(Message::CallError))` from
-                        // `DispatchHandler`, or `Err(..)` from a bespoke handler —
-                        // produces no event.
-                        if let (Some((action, req_payload)), Ok(Some(Message::CallResult(result)))) =
-                            (txn_request, &dispatch_result)
+                        if let (Some((action, request)), Ok(Some(Message::CallResult(result)))) =
+                            (event_request, &dispatch_result)
                         {
-                            emit_transaction_event(
+                            emit_typed_event(
                                 &state.event_tx,
                                 &charge_point_id,
+                                ocpp_version,
                                 &action,
-                                &req_payload,
+                                request,
                                 &result.payload,
-                            );
-                        }
-
-                        // BootNotification / MeterValues events (#345): same
-                        // acceptance gate as the transaction events — only a real
-                        // CALLRESULT, never a CALLERROR, surfaces an event.
-                        if let (Some((action, req_payload)), Ok(Some(Message::CallResult(_)))) =
-                            (lifecycle_request, &dispatch_result)
-                        {
-                            emit_lifecycle_event(
-                                &state.event_tx,
-                                &charge_point_id,
-                                &action,
-                                &req_payload,
                             );
                         }
 
@@ -1272,8 +1286,18 @@ async fn handle_cp_socket(
                                     charge_point_id, unique_id
                                 );
                             }
+                        } else if let Some(reply) = reply_to_undecodable_frame(&text, ocpp_version) {
+                            warn!(
+                                "Malformed OCPP frame from '{}'; answering with a CALLERROR",
+                                charge_point_id
+                            );
+                            if let Ok(reply) = serde_json::to_string(&reply) {
+                                if sink.send(WsMessage::Text(reply)).await.is_err() {
+                                    break 'session;
+                                }
+                            }
                         } else {
-                            // Cannot correlate without a parseable frame — log and continue.
+                            // Cannot correlate without a MessageId — log and continue.
                             warn!("Malformed OCPP frame from '{}'", charge_point_id);
                         }
                     }
@@ -1316,8 +1340,7 @@ async fn handle_cp_socket(
 /// the reference's spec-canonical description and a `{"cause": …}` detail; every
 /// other variant keeps its `Display` text and empty details.
 ///
-/// `ocpp_version` is the negotiated version label (`"1.6"` / `"2.0.1"`) of the
-/// routing dispatcher, threaded from
+/// `ocpp_version` is the OCPP version of the routing dispatcher, threaded from
 /// [`ActionDispatcher::ocpp_version`](ocpp_messages::ActionDispatcher::ocpp_version)
 /// so the `NotSupported` cause can embed it byte-exactly as the reference does
 /// (`_raise_key_error`: `f"{action} not supported by OCPP{version}."`). `None`
@@ -1327,7 +1350,7 @@ async fn handle_cp_socket(
 pub(crate) fn build_call_error(
     unique_id: &str,
     error: &OcppError,
-    ocpp_version: Option<&str>,
+    ocpp_version: Option<OcppVersion>,
 ) -> Message {
     // Port of `_raise_key_error` + `create_call_error` from
     // `ocpp/charge_point.py`: the two unrouted-action errors carry the
@@ -1409,123 +1432,163 @@ pub(crate) fn build_call_error(
     Message::call_error(unique_id.to_string(), code, description, details)
 }
 
-/// Emit the semantic transaction-lifecycle [`TransportEvent`] for an accepted
-/// `StartTransaction` / `StopTransaction` CALL.
-///
-/// Two pieces of context the version-generic dispatcher can't see are bridged
-/// into a typed event for hosts that embed the CSMS (issue #66): the `cp_id`
-/// (which lives at the connection layer, not the payload) and, for
-/// `StartTransaction`, the CSMS-assigned `transactionId` (which lives in the
-/// *response*, not the request). Called only for an accepted CALLRESULT, so a
-/// rejected transaction never surfaces an event; a payload that nonetheless
-/// fails to deserialize is skipped rather than panicking the receive loop.
-///
-/// Mirrors the reference's `@on('StartTransaction')` / `@on('StopTransaction')`
-/// central-system handlers
-/// ([`examples/v16/central_system.py`](https://github.com/mobilityhouse/ocpp/blob/master/examples/v16/central_system.py)).
-fn emit_transaction_event(
-    event_tx: &mpsc::UnboundedSender<TransportEvent>,
-    cp_id: &str,
-    action: &str,
-    request_payload: &serde_json::Value,
-    response_payload: &serde_json::Value,
-) {
-    if action == StartTransactionRequest::ACTION_NAME {
-        let (Ok(req), Ok(resp)) = (
-            serde_json::from_value::<StartTransactionRequest>(request_payload.clone()),
-            serde_json::from_value::<StartTransactionResponse>(response_payload.clone()),
-        ) else {
-            warn!("Accepted StartTransaction from '{cp_id}' failed to decode for event");
-            return;
-        };
-        info!(
-            "ChargePoint '{}' started transaction {} on connector {}",
-            cp_id, resp.transaction_id, req.connector_id
-        );
-        let _ = event_tx.send(TransportEvent::TransactionStarted {
-            cp_id: cp_id.to_string(),
-            connector_id: req.connector_id,
-            id_tag: req.id_tag,
-            meter_start: req.meter_start,
-            timestamp: req.timestamp,
-            transaction_id: resp.transaction_id,
-        });
-    } else if action == StopTransactionRequest::ACTION_NAME {
-        let Ok(req) = serde_json::from_value::<StopTransactionRequest>(request_payload.clone())
-        else {
-            warn!("Accepted StopTransaction from '{cp_id}' failed to decode for event");
-            return;
-        };
-        info!(
-            "ChargePoint '{}' stopped transaction {} (meterStop {})",
-            cp_id, req.transaction_id, req.meter_stop
-        );
-        let _ = event_tx.send(TransportEvent::TransactionStopped {
-            cp_id: cp_id.to_string(),
-            transaction_id: req.transaction_id,
-            meter_stop: req.meter_stop,
-            timestamp: req.timestamp,
-            reason: req.reason,
-            id_tag: req.id_tag,
-        });
+/// Whether an accepted CALL of `action` from a session of `version` is also
+/// surfaced as a typed [`TransportEvent`]. A session whose subprotocol this
+/// library does not speak gets none: its payloads could not be decoded.
+fn has_typed_event(version: Option<OcppVersion>, action: &str) -> bool {
+    match version {
+        Some(OcppVersion::V16J) => matches!(
+            action,
+            "BootNotification"
+                | "StatusNotification"
+                | "StartTransaction"
+                | "StopTransaction"
+                | "MeterValues"
+        ),
+        Some(OcppVersion::V201) => matches!(
+            action,
+            "BootNotification" | "StatusNotification" | "TransactionEvent" | "MeterValues"
+        ),
+        None => false,
     }
 }
 
-/// Emit the semantic [`TransportEvent`] for an accepted `BootNotification` /
-/// `MeterValues` CALL (issue #345, part of the charge-hub embeddable-CSMS
-/// surface #66).
-///
-/// Both actions carry all their event fields in the *request* (unlike
-/// `StartTransaction`, whose id lives in the response), but — like the
-/// transaction-lifecycle events — the event is emitted only for an accepted
-/// CALLRESULT, so a CALL the CSMS refuses surfaces nothing. The `cp_id` is
-/// bridged from the connection layer. A payload that nonetheless fails to
-/// deserialize is logged and skipped rather than panicking the receive loop.
-///
-/// Mirrors the reference's `@on('BootNotification')` / `@on('MeterValues')`
-/// central-system handlers
-/// ([`examples/v16/central_system.py`](https://github.com/mobilityhouse/ocpp/blob/master/examples/v16/central_system.py)).
-fn emit_lifecycle_event(
-    event_tx: &mpsc::UnboundedSender<TransportEvent>,
+/// Decode `payload` as `T` for a typed event, or log and skip: the handler
+/// accepted the CALL, so a payload that still fails to decode is a bug worth a
+/// warning, never a panic in the receive loop.
+fn decode_for_event<T: serde::de::DeserializeOwned>(
     cp_id: &str,
     action: &str,
-    request_payload: &serde_json::Value,
+    payload: serde_json::Value,
+) -> Option<T> {
+    serde_json::from_value(payload)
+        .map_err(|e| warn!("Accepted {action} from '{cp_id}' failed to decode for event: {e}"))
+        .ok()
+}
+
+/// Emit the typed [`TransportEvent`] for an accepted CALL (one that
+/// [`has_typed_event`]), decoded with the session's OCPP version.
+///
+/// 1.6J: `BootNotification`, `StatusNotification`, `StartTransaction` (with the
+/// CSMS-assigned id from the response), `StopTransaction`, `MeterValues`.
+/// 2.0.1: the `*V201` events carrying the typed request. Mirrors the reference's
+/// central-system `@on` handlers
+/// ([`examples/v16/central_system.py`](https://github.com/mobilityhouse/ocpp/blob/master/examples/v16/central_system.py)).
+fn emit_typed_event(
+    event_tx: &mpsc::UnboundedSender<TransportEvent>,
+    cp_id: &str,
+    version: Option<OcppVersion>,
+    action: &str,
+    request: serde_json::Value,
+    response: &serde_json::Value,
 ) {
-    if action == BootNotificationRequest::ACTION_NAME {
-        let Ok(req) = serde_json::from_value::<BootNotificationRequest>(request_payload.clone())
-        else {
-            warn!("Accepted BootNotification from '{cp_id}' failed to decode for event");
-            return;
-        };
-        info!(
-            "ChargePoint '{}' booted (vendor '{}', model '{}')",
-            cp_id, req.charge_point_vendor, req.charge_point_model
-        );
-        let _ = event_tx.send(TransportEvent::BootNotification {
-            cp_id: cp_id.to_string(),
-            vendor: req.charge_point_vendor,
-            model: req.charge_point_model,
-            serial_number: req.charge_point_serial_number,
-            firmware_version: req.firmware_version,
-        });
-    } else if action == MeterValuesRequest::ACTION_NAME {
-        let Ok(req) = serde_json::from_value::<MeterValuesRequest>(request_payload.clone()) else {
-            warn!("Accepted MeterValues from '{cp_id}' failed to decode for event");
-            return;
-        };
-        info!(
-            "ChargePoint '{}' reported {} meter value(s) on connector {} (txn {:?})",
-            cp_id,
-            req.meter_values.len(),
-            req.connector_id,
-            req.transaction_id
-        );
-        let _ = event_tx.send(TransportEvent::MeterValues {
-            cp_id: cp_id.to_string(),
-            connector_id: req.connector_id,
-            transaction_id: req.transaction_id,
-            meter_values: req.meter_values,
-        });
+    let cp = cp_id.to_string();
+    let event = match (version, action) {
+        (Some(OcppVersion::V16J), "BootNotification") => {
+            decode_for_event::<BootNotificationRequest>(cp_id, action, request).map(|req| {
+                info!(
+                    "ChargePoint '{}' booted (vendor '{}', model '{}')",
+                    cp_id, req.charge_point_vendor, req.charge_point_model
+                );
+                TransportEvent::BootNotification {
+                    cp_id: cp,
+                    vendor: req.charge_point_vendor,
+                    model: req.charge_point_model,
+                    serial_number: req.charge_point_serial_number,
+                    firmware_version: req.firmware_version,
+                }
+            })
+        }
+        (Some(OcppVersion::V16J), "StatusNotification") => {
+            decode_for_event::<StatusNotificationRequest>(cp_id, action, request).map(|req| {
+                info!(
+                    "ChargePoint '{}' connector {} -> {:?}",
+                    cp_id, req.connector_id, req.status
+                );
+                TransportEvent::StatusNotification {
+                    cp_id: cp,
+                    connector_id: req.connector_id,
+                    status: req.status,
+                }
+            })
+        }
+        (Some(OcppVersion::V16J), "StartTransaction") => {
+            let req = decode_for_event::<StartTransactionRequest>(cp_id, action, request);
+            let resp =
+                decode_for_event::<StartTransactionResponse>(cp_id, action, response.clone());
+            req.zip(resp).map(|(req, resp)| {
+                info!(
+                    "ChargePoint '{}' started transaction {} on connector {}",
+                    cp_id, resp.transaction_id, req.connector_id
+                );
+                TransportEvent::TransactionStarted {
+                    cp_id: cp,
+                    connector_id: req.connector_id,
+                    id_tag: req.id_tag,
+                    meter_start: req.meter_start,
+                    timestamp: req.timestamp,
+                    transaction_id: resp.transaction_id,
+                }
+            })
+        }
+        (Some(OcppVersion::V16J), "StopTransaction") => {
+            decode_for_event::<StopTransactionRequest>(cp_id, action, request).map(|req| {
+                info!(
+                    "ChargePoint '{}' stopped transaction {} (meterStop {})",
+                    cp_id, req.transaction_id, req.meter_stop
+                );
+                TransportEvent::TransactionStopped {
+                    cp_id: cp,
+                    transaction_id: req.transaction_id,
+                    meter_stop: req.meter_stop,
+                    timestamp: req.timestamp,
+                    reason: req.reason,
+                    id_tag: req.id_tag,
+                }
+            })
+        }
+        (Some(OcppVersion::V16J), "MeterValues") => {
+            decode_for_event::<MeterValuesRequest>(cp_id, action, request).map(|req| {
+                TransportEvent::MeterValues {
+                    cp_id: cp,
+                    connector_id: req.connector_id,
+                    transaction_id: req.transaction_id,
+                    meter_values: req.meter_values,
+                }
+            })
+        }
+        (Some(OcppVersion::V201), "BootNotification") => {
+            decode_for_event::<ocpp_messages::v201::BootNotificationRequest>(cp_id, action, request)
+                .map(|req| TransportEvent::BootNotificationV201 {
+                    cp_id: cp,
+                    request: Box::new(req),
+                })
+        }
+        (Some(OcppVersion::V201), "StatusNotification") => decode_for_event::<
+            ocpp_messages::v201::StatusNotificationRequest,
+        >(cp_id, action, request)
+        .map(|req| TransportEvent::StatusNotificationV201 {
+            cp_id: cp,
+            request: Box::new(req),
+        }),
+        (Some(OcppVersion::V201), "TransactionEvent") => {
+            decode_for_event::<ocpp_messages::v201::TransactionEventRequest>(cp_id, action, request)
+                .map(|req| TransportEvent::TransactionEventV201 {
+                    cp_id: cp,
+                    request: Box::new(req),
+                })
+        }
+        (Some(OcppVersion::V201), "MeterValues") => decode_for_event::<
+            ocpp_messages::v201::MeterValuesRequest,
+        >(cp_id, action, request)
+        .map(|req| TransportEvent::MeterValuesV201 {
+            cp_id: cp,
+            request: Box::new(req),
+        }),
+        _ => None,
+    };
+    if let Some(event) = event {
+        let _ = event_tx.send(event);
     }
 }
 
@@ -1672,8 +1735,8 @@ mod tests {
         };
         let v: serde_json::Value = serde_json::from_str(&text).unwrap();
         (
-            v.get("2").and_then(|a| a.as_str()).unwrap().to_string(),
-            v.get("1").and_then(|i| i.as_str()).unwrap().to_string(),
+            v.get(2).and_then(|a| a.as_str()).unwrap().to_string(),
+            v.get(1).and_then(|i| i.as_str()).unwrap().to_string(),
         )
     }
 
@@ -2897,7 +2960,7 @@ mod tests {
         let call_text = status_notification_frame(1, "Charging");
         let call_id = {
             let v: serde_json::Value = serde_json::from_str(&call_text).unwrap();
-            v.get("1").and_then(|i| i.as_str()).unwrap().to_string()
+            v.get(1).and_then(|i| i.as_str()).unwrap().to_string()
         };
         ws.send(WsMsg::Text(call_text)).await.unwrap();
 
