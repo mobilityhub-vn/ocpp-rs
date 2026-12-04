@@ -408,10 +408,11 @@ Notable fixes made on the way to 1.0.0:
 - Dependencies updated in `Cargo.lock` for the RustSec advisories open on 2026-12-05, all within MSRV
   1.88: `h2` 0.4.21 (RUSTSEC-2026-0258, unbounded empty DATA frames), `url` 2.5.9 (RUSTSEC-2026-0592,
   stack overflow in `Url::origin()`), `tokio` 1.54.1 (RUSTSEC-2026-0386, `AsyncFd` I/O safety) and
-  `anyhow` 1.0.105 (RUSTSEC-2026-0190, `downcast_mut` unsoundness). The yanked `pin-project-lite` 0.2.17
-  is replaced by 0.2.19. None of them was reachable through ocpp-rs: the server speaks HTTP/1.1 only, so
-  `h2` never serves a peer, and neither ocpp-rs nor its WebSocket and schema crates call `Url::origin()`,
-  `AsyncFd` or `downcast_mut`.
+  `anyhow` 1.0.105 (RUSTSEC-2026-0190, `downcast_mut` unsoundness) and `rustix` 1.1.6 (RUSTSEC-2026-0486,
+  xattr functions). The yanked `pin-project-lite` 0.2.17 is replaced by 0.2.19. None of them was reachable
+  through ocpp-rs: the server speaks HTTP/1.1 only, so `h2` never serves a peer, and neither ocpp-rs nor
+  its WebSocket, TLS and schema crates call `Url::origin()`, `AsyncFd`, `downcast_mut` or the xattr
+  functions.
 - The demo Docker image runs `apt-get upgrade` in its runtime stage, which takes the Debian fixes for the
   HIGH CVEs found in `debian:bookworm-slim` (CVE-2025-6020 in PAM, CVE-2026-85091 in zlib,
   CVE-2026-124851 in zstd).
