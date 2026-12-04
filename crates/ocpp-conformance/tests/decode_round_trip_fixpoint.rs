@@ -77,6 +77,7 @@
 use ocpp_messages::serialization::MessageSerializer;
 use ocpp_types::{
     CallErrorCode, CallErrorMessage, CallMessage, CallResultMessage, Message, MessageType,
+    OcppVersion,
 };
 use proptest::prelude::*;
 use serde_json::Value;
@@ -84,7 +85,7 @@ use serde_json::Value;
 /// Frames are decoded/encoded through the 1.6J rules; only the size limit
 /// differs between versions and the bounded inputs here never approach it, so
 /// the choice is immaterial to the fixpoint property.
-const VERSION: &str = "1.6J";
+const VERSION: OcppVersion = OcppVersion::V16J;
 
 /// The 12 spec-defined [`CallErrorCode`]s. A CALLERROR frame only decodes when
 /// its `error_code` is one of these (an out-of-spec code is rejected by

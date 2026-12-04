@@ -25,7 +25,7 @@
 //! Part of **M8 — Conformance** (Issue #264). Test-only; no production code.
 
 use ocpp_messages::serialization::MessageSerializer;
-use ocpp_types::{CallErrorCode, CallErrorMessage, Message, OcppError, RawMessage};
+use ocpp_types::{CallErrorCode, CallErrorMessage, Message, OcppError, OcppVersion, RawMessage};
 use serde_json::json;
 
 /// Every `CallErrorCode` variant paired with its authoritative OCPP wire string,
@@ -82,7 +82,7 @@ fn callerror_wire(unique_id: &str, code: &str) -> String {
 /// Resolve a raw CALLERROR frame through the public framing entrypoint — the
 /// Rust analog of the reference's `unpack(...)` + `CallError.to_exception()`.
 fn resolve_via_framing(wire: &str) -> Result<Message, OcppError> {
-    MessageSerializer::new().deserialize_message(wire, "1.6J")
+    MessageSerializer::new().deserialize_message(wire, OcppVersion::V16J)
 }
 
 /// Pin every code's wire spelling: the hand-written [`CallErrorCode::as_str`],

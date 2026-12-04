@@ -97,14 +97,6 @@ pub enum OcppError {
     #[error("Invalid state for operation: {operation}, current state: {state}")]
     InvalidState { operation: String, state: String },
 
-    /// Rate limit exceeded
-    #[error("Rate limit exceeded for {operation}")]
-    RateLimitExceeded { operation: String },
-
-    /// Database error
-    #[error("Database error: {message}")]
-    Database { message: String },
-
     /// A CALL received a CALLERROR response from the remote endpoint.
     /// Carries the structured error code, human-readable description, and
     /// optional detail payload from the CALLERROR frame.

@@ -68,7 +68,7 @@
 //! Part of **M8 — Conformance** (Issue #406). Test-only; no production code.
 
 use ocpp_messages::serialization::MessageSerializer;
-use ocpp_types::{Message, OcppError};
+use ocpp_types::{Message, OcppError, OcppVersion};
 use proptest::prelude::*;
 use serde_json::Value;
 
@@ -84,7 +84,7 @@ fn decode(bytes: &[u8]) -> Result<Message, OcppError> {
         message: format!("invalid UTF-8: {e}"),
     })?;
     // Version only selects the size limit; the decode semantics are identical.
-    MessageSerializer::new().deserialize_message(text, "1.6J")
+    MessageSerializer::new().deserialize_message(text, OcppVersion::V16J)
 }
 
 /// The closed set of error variants the decode boundary is allowed to surface.
