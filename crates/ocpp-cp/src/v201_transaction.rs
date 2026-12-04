@@ -110,7 +110,9 @@ fn evse_of(session: &SessionRef) -> EvseType {
 ///
 /// A 1.6J `idTag` is an untyped identifier that in practice holds an RFID card's
 /// UID, so it maps onto an `ISO14443` [`IdTokenType`] — the RFID token kind.
-fn id_token_of(id_tag: &str) -> IdTokenType {
+/// `pub(crate)` so the 2.0.1 `Authorize` path presents a tag as the same token
+/// kind a `TransactionEvent` does.
+pub(crate) fn id_token_of(id_tag: &str) -> IdTokenType {
     IdTokenType {
         id_token: id_tag.to_string(),
         kind: IdTokenEnumType::Iso14443,
@@ -297,6 +299,44 @@ pub fn transaction_event_started_on_power_path_close(
     }
 }
 
+/// Build a `TransactionEvent(Started)` for a transaction **opened when an EV is
+/// detected in the parking bay** — the start a station whose `TxStartPoint`
+/// includes `ParkingBayOccupancy` performs.
+///
+/// The vehicle is in the bay but not yet connected, authorized or charging, so
+/// the event reports `triggerReason = EVDetected`, `chargingState = Idle`,
+/// `seqNo = 0`, and carries **no** `idToken` and **no** `meterValue`. The
+/// transaction then advances as the vehicle plugs in
+/// ([`transaction_event_cable_plugged_in`]) and is authorized.
+#[must_use]
+pub(crate) fn transaction_event_started_on_ev_detected(
+    session: &SessionRef,
+    timestamp: &str,
+) -> TransactionEventRequest {
+    TransactionEventRequest {
+        event_type: TransactionEventEnumType::Started,
+        timestamp: timestamp.to_string(),
+        trigger_reason: TriggerReasonEnumType::EVDetected,
+        seq_no: 0,
+        transaction_info: TransactionType {
+            transaction_id: session.transaction_id.to_string(),
+            charging_state: Some(ChargingStateEnumType::Idle),
+            time_spent_charging: None,
+            stopped_reason: None,
+            remote_start_id: None,
+            custom_data: None,
+        },
+        offline: None,
+        number_of_phases_used: None,
+        cable_max_current: None,
+        reservation_id: None,
+        evse: Some(evse_of(session)),
+        meter_value: None,
+        id_token: None,
+        custom_data: None,
+    }
+}
+
 /// The periodic `Sample.Periodic` meter value: the active-import energy reading,
 /// plus — when `bounded_power_w` is `Some` — a `Power.Active.Import` reading of
 /// the profile-bounded power the station may draw (slice 7e, Issue #455).
@@ -387,6 +427,33 @@ pub fn transaction_event_updated(
     }
 }
 
+/// The two 2.0.1 fields an `Ended` event carries to say why the transaction
+/// stopped: `transactionInfo.stoppedReason` and the event's `triggerReason`.
+///
+/// An explicit stop derives both from a 1.6J [`Reason`] ([`EndReasons::from_reason`]).
+/// A stop point that fires on a charging-state change (the `EnergyTransfer` and
+/// `PowerPathClosed` `TxStopPoint`s) needs a pair the 1.6J `Reason` cannot name
+/// — `stoppedReason = StoppedByEV` has no 1.6J twin — so the pair can also be
+/// built directly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EndReasons {
+    /// `transactionInfo.stoppedReason` of the `Ended` event.
+    pub(crate) stopped_reason: ReasonEnumType,
+    /// `triggerReason` of the `Ended` event.
+    pub(crate) trigger_reason: TriggerReasonEnumType,
+}
+
+impl EndReasons {
+    /// The pair a 1.6J `reason` maps to ([`reason_to_v201`] and
+    /// [`reason_to_v201_trigger`]).
+    pub(crate) fn from_reason(reason: Reason) -> Self {
+        Self {
+            stopped_reason: reason_to_v201(reason),
+            trigger_reason: reason_to_v201_trigger(reason),
+        }
+    }
+}
+
 /// Build a `TransactionEvent(Ended)` — the final event of a transaction.
 ///
 /// `chargingState = Idle`, a `Transaction.End` meter reading, and both 2.0.1
@@ -403,16 +470,36 @@ pub fn transaction_event_ended(
     reason: Reason,
     timestamp: &str,
 ) -> TransactionEventRequest {
+    transaction_event_ended_with(
+        session,
+        seq_no,
+        id_tag,
+        meter_stop_wh,
+        EndReasons::from_reason(reason),
+        timestamp,
+    )
+}
+
+/// As [`transaction_event_ended`], but with the `stoppedReason` / `triggerReason`
+/// pair given explicitly instead of derived from a 1.6J `Reason`.
+pub(crate) fn transaction_event_ended_with(
+    session: &SessionRef,
+    seq_no: i32,
+    id_tag: &str,
+    meter_stop_wh: f64,
+    end_reasons: EndReasons,
+    timestamp: &str,
+) -> TransactionEventRequest {
     TransactionEventRequest {
         event_type: TransactionEventEnumType::Ended,
         timestamp: timestamp.to_string(),
-        trigger_reason: reason_to_v201_trigger(reason),
+        trigger_reason: end_reasons.trigger_reason,
         seq_no,
         transaction_info: TransactionType {
             transaction_id: session.transaction_id.to_string(),
             charging_state: Some(ChargingStateEnumType::Idle),
             time_spent_charging: None,
-            stopped_reason: Some(reason_to_v201(reason)),
+            stopped_reason: Some(end_reasons.stopped_reason),
             remote_start_id: None,
             custom_data: None,
         },
@@ -1073,6 +1160,82 @@ mod tests {
         assert_eq!(payload["triggerReason"], "CablePluggedIn");
         assert_eq!(payload["seqNo"], 0);
         assert_eq!(payload["transactionInfo"]["chargingState"], "EVConnected");
+    }
+
+    #[test]
+    fn started_on_ev_detected_opens_idle_with_no_token_and_no_reading() {
+        let s = session();
+        let req = transaction_event_started_on_ev_detected(&s, TS);
+
+        assert_eq!(req.event_type, TransactionEventEnumType::Started);
+        assert_eq!(req.trigger_reason, TriggerReasonEnumType::EVDetected);
+        assert_eq!(req.seq_no, 0);
+        assert_eq!(req.transaction_info.transaction_id, "42");
+        // The vehicle is in the bay but not plugged in, authorized or charging.
+        assert_eq!(
+            req.transaction_info.charging_state,
+            Some(ChargingStateEnumType::Idle)
+        );
+        assert!(req.transaction_info.stopped_reason.is_none());
+        assert!(req.id_token.is_none());
+        assert!(req.meter_value.is_none());
+        let evse = req.evse.as_ref().expect("started carries evse");
+        assert_eq!((evse.id, evse.connector_id), (1, Some(1)));
+
+        let payload = serde_json::to_value(&req).unwrap();
+        assert_eq!(payload["triggerReason"], "EVDetected");
+        assert_eq!(payload["transactionInfo"]["chargingState"], "Idle");
+    }
+
+    #[test]
+    fn ended_with_explicit_reasons_reports_them_instead_of_the_16j_mapping() {
+        let s = session();
+        let req = transaction_event_ended_with(
+            &s,
+            4,
+            "RFID-CAFE",
+            2000.0,
+            EndReasons {
+                stopped_reason: ReasonEnumType::StoppedByEV,
+                trigger_reason: TriggerReasonEnumType::ChargingStateChanged,
+            },
+            TS,
+        );
+        assert_eq!(req.event_type, TransactionEventEnumType::Ended);
+        assert_eq!(
+            req.trigger_reason,
+            TriggerReasonEnumType::ChargingStateChanged
+        );
+        assert_eq!(
+            req.transaction_info.stopped_reason,
+            Some(ReasonEnumType::StoppedByEV)
+        );
+        assert_eq!(
+            req.transaction_info.charging_state,
+            Some(ChargingStateEnumType::Idle)
+        );
+        assert_eq!(req.seq_no, 4);
+        assert_eq!(req.id_token.as_ref().unwrap().id_token, "RFID-CAFE");
+
+        // The 1.6J-reason builder is the same event with the derived pair.
+        assert_eq!(
+            transaction_event_ended(&s, 4, "RFID-CAFE", 2000.0, Reason::EVDisconnected, TS),
+            transaction_event_ended_with(
+                &s,
+                4,
+                "RFID-CAFE",
+                2000.0,
+                EndReasons::from_reason(Reason::EVDisconnected),
+                TS
+            )
+        );
+        assert_eq!(
+            EndReasons::from_reason(Reason::EVDisconnected),
+            EndReasons {
+                stopped_reason: ReasonEnumType::EVDisconnected,
+                trigger_reason: TriggerReasonEnumType::EVDeparted,
+            }
+        );
     }
 
     #[test]

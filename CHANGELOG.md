@@ -121,6 +121,13 @@ The simulator speaks 2.0.1 when configured with `ChargePointConfig::for_version(
   `GetMonitoringReport` (#498, #499, #503, #504, #495); `NotifyEvent` when a monitor trips, including on
   a threshold-crossing `SetVariables` write, gated by the active monitoring level (#570, #576, #600).
 - **Authorization and local list:** `SendLocalList`, `GetLocalListVersion` (#488), `ClearCache` (#492).
+  `ChargePoint::authorize(id_tag)` works on a 2.0.1 station: it sends the 2.0.1 `Authorize` (the tag as an
+  `ISO14443` `idToken`), keeps the local list, cache and offline precedence, refreshes the authorization
+  cache, and answers in the 1.6J `IdTagInfo` shape: `Accepted`, `Blocked`, `Expired`, `Invalid` and
+  `ConcurrentTx` carry over, and `NoCredit`, `NotAllowedTypeEVSE`, `NotAtThisLocation`, `NotAtThisTime`
+  and `Unknown` become `Invalid`. New `ChargePoint::authorize_v201(id_token)` returns the full 2.0.1
+  answer for a token of any kind (and is `NotSupported` on 1.6J). The `charge_point` example authorizes on
+  both versions.
 - **Transactions, `TxStartPoint` and `TxStopPoint`:** `TransactionEvent` for the whole lifecycle (#424,
   #425), `RequestStartTransaction` and `RequestStopTransaction` with `remoteStartId`, `groupIdToken` and
   an installed TxProfile (#443, #444, #451, #453, #456), `GetTransactionStatus` (#506), `CostUpdated`
@@ -138,6 +145,29 @@ The simulator speaks 2.0.1 when configured with `ChargePointConfig::for_version(
     stop point acts on `ChargePoint::deauthorize(id_tag)` and ends it with `DeAuthorized` and
     `Deauthorized`. As OCPP 2.0.1 Part 2 requires, the transaction ends as soon as any configured stop
     condition stops holding (#605).
+  - `TxStopPoint` `EnergyTransfer` and `PowerPathClosed`: the power path is closed in the charging states
+    `Charging` and `SuspendedEV`, and energy flows only in `Charging`. Under `EnergyTransfer` the
+    transaction ends when the state leaves `Charging`; under `PowerPathClosed` when the power path opens
+    (the state goes to `EVConnected` or `SuspendedEVSE`). It ends with one `TransactionEvent(Ended)` with
+    trigger reason `ChargingStateChanged` and stopped reason `StoppedByEV` when the new state is
+    `SuspendedEV`, `Local` otherwise, through the same claimed `stop_transaction` path and with the
+    connector's latest energy reading. Without the stop point the same hooks are one `Updated`. New hooks
+    `ChargePoint::energy_transfer_stopped(evse_id, suspended_by_ev)` (`Charging` to `SuspendedEV` or
+    `SuspendedEVSE`) and `ChargePoint::power_path_opened(evse_id)` (to `EVConnected`); the stop points
+    also act on `transition_charging_state` and `plug_in_cable`.
+  - `TxStartPoint` and `TxStopPoint` `ParkingBayOccupancy`: new `ChargePoint::ev_detected(evse_id)` opens
+    the transaction under the start point (`Started`, trigger reason `EVDetected`, charging state `Idle`,
+    not authorized, and a later `start_transaction` folds onto it); new `ChargePoint::ev_departed(evse_id)`
+    ends it under the stop point (`EVDeparted`, `EVDisconnected`).
+  - `TxStartPoint` and `TxStopPoint` `DataSigned` cannot be modelled and are refused:
+    `ChargePoint::new` returns a configuration error for a `tx_start_points` or `tx_stop_points` list that
+    names it, and `SetVariables` answers `Rejected` for it.
+  - The device model has `TxCtrlr.TxStartPoint` and `TxCtrlr.TxStopPoint` (`MemberList`, read-write,
+    reported with the supported members as `valuesList`). `tx_start_points` and `tx_stop_points` seed them
+    and the station acts on their live value: `GetVariables` reads the current lists, `SetVariables`
+    changes what the simulator acts on (`Rejected` for an unknown member or `DataSigned`), and
+    `GetBaseReport` and `GetReport` include them. New `ChargePoint::tx_start_points()` and
+    `ChargePoint::tx_stop_points()` read the sets in force.
 - **Smart charging:** `SetChargingProfile`, `ClearChargingProfile`, `GetChargingProfiles`,
   `GetCompositeSchedule` (#472, #477, #479, #480); the installed TxProfile is enforced on periodic
   metering with composite-schedule resolution, `minChargingRate` and phase conversion (#463, #466, #468,
@@ -185,6 +215,14 @@ The simulator speaks 2.0.1 when configured with `ChargePointConfig::for_version(
 - The workspace version is 1.0.0 and the repository URLs point at `mobilityhub-vn/ocpp-rs`.
 - `ChargePointConfig` has a new field, `tx_stop_points`. Code that builds `ChargePointConfig` with a
   struct literal and no `..Default::default()` must add it.
+- `ChargePointConfig::tx_start_points` and `tx_stop_points` are the sets the station starts with: they seed
+  the device-model variables `TxCtrlr.TxStartPoint` and `TxCtrlr.TxStopPoint`, and the station acts on the
+  live value, which a CSMS can change.
+- `ChargePoint::new` returns a configuration error for a `tx_start_points` or `tx_stop_points` list that
+  names `DataSigned`.
+- `ChargingStateChangeOutcome` has a new variant, `Ended { transaction_id }`: a state change that stopped
+  an `EnergyTransfer` or `PowerPathClosed` stop point ended the transaction. A `match` on the outcome that
+  has no wildcard arm must handle it.
 - `TransportConfig::enable_compression` is kept but has no effect: permessage-deflate is not negotiated.
   `TransportConfig::message_buffer_size` is kept but documented as reserved: nothing reads it in 1.0, and
   the internal queues are unbounded `mpsc` channels.
@@ -252,9 +290,9 @@ The full list, with reasons, is in the [README](README.md#known-limitations). In
   profiles 1 to 3.
 - No persistence, metrics endpoint or HTTP API; the host consumes `TransportEvent`s. The server has no
   rate limiting or graceful drain, and the simulator does not reconnect on its own.
-- 2.0.1 `TxStartPoint` `DataSigned` and `ParkingBayOccupancy`, and `TxStopPoint` `PowerPathClosed`,
-  `EnergyTransfer`, `DataSigned` and `ParkingBayOccupancy`, are accepted in configuration but not acted
-  on.
+- 2.0.1 `TxStartPoint` and `TxStopPoint` `DataSigned` cannot be modelled and are refused. Every other
+  start and stop point is acted on, driven by the events the application injects; the simulator has no EV,
+  contactor or parking sensor of its own.
 - The simulator maps `evseId` to `connectorId` one to one with one connector per EVSE.
 - Typed `TransportEvent`s for boot, status, meter values and transactions exist for 1.6J stations only.
 - OCPP 2.0, OCPP 2.1 and SOAP are not supported.
