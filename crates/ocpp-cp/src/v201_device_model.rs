@@ -287,14 +287,16 @@ pub struct V201DeviceModel {
     /// [`FactoryDefault`] set, or [`HardWiredOnly`]. Defaults to
     /// [`DEFAULT_MONITORING_BASE`] ([`All`]) until a CSMS narrows it.
     ///
-    /// Recorded but not (fully) **enforced**: the monitor store models only the
-    /// CSMS-installed monitors and has no pre-configured / hard-wired seam yet, so
-    /// selecting a base changes no monitor's activation today. The selected base
-    /// is stored and readable ([`active_monitoring_base`]) so a future
-    /// pre-configured-monitor seam can honor it — mirroring how the reporting
-    /// level ([`active_monitoring_level`]) landed before the emitter that reads
-    /// it. Because the store has no hard-wired monitors, [`HardWiredOnly`] is a
-    /// modeled seam — see [`set_monitoring_base`].
+    /// A stored selector with nothing to gate (Issue #601, decided for 1.0): the
+    /// base chooses among a station's *pre-configured* monitor sets, and this
+    /// simulator ships none — every monitor it holds is CSMS-installed through
+    /// `SetVariableMonitoring` and is active under every base. So selecting
+    /// [`All`] or [`FactoryDefault`] is recorded and readable
+    /// ([`active_monitoring_base`]) but changes no monitor's activation, by
+    /// construction rather than as pending work. [`HardWiredOnly`] would ask for
+    /// a hard-wired set the station does not have, so it is answered
+    /// `NotSupported` — see [`set_monitoring_base`]. The reporting **level**
+    /// ([`active_monitoring_level`]) is the monitoring gate that is enforced.
     ///
     /// [`All`]: MonitorBaseEnumType::All
     /// [`FactoryDefault`]: MonitorBaseEnumType::FactoryDefault
@@ -1176,15 +1178,14 @@ impl V201DeviceModel {
     ///   tracks (the CSMS-installed set is a subset of `All`; `FactoryDefault`
     ///   selects the pre-configured subset — currently empty, but a well-defined
     ///   choice), so the station records the selection.
-    /// - [`HardWiredOnly`] → this is a **modeled seam**. The monitor store models
-    ///   only CSMS-installed monitors and has no hard-wired-monitor seam, so the
-    ///   station has no hard-wired set to activate. Rather than silently record a
-    ///   base it cannot honor (which would make [`active_monitoring_base`] claim
-    ///   `HardWiredOnly` is active while no hard-wired monitor exists), the
-    ///   station answers [`NotSupported`] and leaves the stored base
-    ///   **unchanged** — the same "a non-accept leaves state unchanged" shape as
-    ///   [`set_monitoring_level`]'s out-of-range rejection. When a real hard-wired
-    ///   seam lands, this arm records the base and returns `Accepted`.
+    /// - [`HardWiredOnly`] → the station has no hard-wired monitors (it models
+    ///   only CSMS-installed ones), so there is no hard-wired set to activate.
+    ///   Rather than record a base it cannot honor (which would make
+    ///   [`active_monitoring_base`] claim `HardWiredOnly` is active while no
+    ///   hard-wired monitor exists), the station answers [`NotSupported`] and
+    ///   leaves the stored base **unchanged** — the same "a non-accept leaves
+    ///   state unchanged" shape as [`set_monitoring_level`]'s out-of-range
+    ///   rejection.
     ///
     /// `base` is matched, never parsed or indexed, so no wire value can panic.
     ///
@@ -1204,7 +1205,7 @@ impl V201DeviceModel {
                 self.active_monitoring_base = base;
                 GenericDeviceModelStatusEnumType::Accepted
             }
-            // Modeled seam: no hard-wired monitors are modeled, so there is
+            // No hard-wired monitors exist on this station, so there is
             // nothing to activate. Report `NotSupported` and leave the stored
             // base unchanged rather than claim a base the station cannot honor.
             MonitorBaseEnumType::HardWiredOnly => GenericDeviceModelStatusEnumType::NotSupported,
@@ -2332,7 +2333,7 @@ mod tests {
     #[test]
     fn set_monitoring_base_hard_wired_only_is_not_supported_and_leaves_state_unchanged() {
         let mut model = V201DeviceModel::new();
-        // Seed a known-good base so we can prove the modeled `HardWiredOnly` seam
+        // Seed a known-good base so we can prove the `HardWiredOnly` refusal
         // does not clobber it.
         assert_eq!(
             model.set_monitoring_base(MonitorBaseEnumType::FactoryDefault),
