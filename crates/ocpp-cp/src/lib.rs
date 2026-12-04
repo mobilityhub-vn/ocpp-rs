@@ -11845,15 +11845,18 @@ mod tests {
     // --- dispatcher wiring tests ---
 
     #[tokio::test]
-    async fn dispatcher_has_19_default_handlers() {
+    async fn dispatcher_has_26_default_handlers() {
         let cp = ChargePoint::new(ChargePointConfig::default()).unwrap();
         // 10 Core Profile actions + GetDiagnostics + UpdateFirmware
         // (firmware-management, #69/#70) + ReserveNow + CancelReservation
         // (§5.14/§5.4, #71) + SetChargingProfile + ClearChargingProfile
         // (Smart Charging, §5.16/§5.2, #94) + GetCompositeSchedule
         // (Smart Charging, §5.x, #95) + GetLocalListVersion + SendLocalList
-        // (Local Authorization List, §5.x, #93).
-        assert_eq!(cp.handler_count().await, 19);
+        // (Local Authorization List, §5.x, #93) + the seven CSMS-initiated
+        // messages of the security extension (CertificateSigned,
+        // DeleteCertificate, ExtendedTriggerMessage, GetInstalledCertificateIds,
+        // GetLog, InstallCertificate, SignedUpdateFirmware).
+        assert_eq!(cp.handler_count().await, 26);
     }
 
     #[tokio::test]
@@ -14492,9 +14495,10 @@ mod tests {
 
     #[tokio::test]
     async fn v201_get_installed_certificate_ids_is_v201_only() {
-        // A 1.6J CP has no GetInstalledCertificateIds handler (no per-use trust
-        // model), so the v201-only action is unrouted → CallError, never a
-        // CallResult.
+        // A 1.6J CP answers GetInstalledCertificateIds with the security
+        // extension's handler, whose schema requires `certificateType`: the
+        // 2.0.1 request without it is refused (CallError), never answered by
+        // the 2.0.1 handler.
         let cp = ChargePoint::new(ChargePointConfig::for_version(OcppVersion::V16J)).unwrap();
         let resp = cp
             .handle_message(Message::Call(make_v201_get_installed_certificate_ids(None)))
@@ -14507,9 +14511,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v201_certificate_signed_is_v201_only() {
-        // A 1.6J CP has no CertificateSigned handler, so the v201-only action is
-        // unrouted → CallError, never a CallResult.
+    async fn v201_certificate_signed_on_a_1_6j_station_is_the_security_extensions() {
+        // A 1.6J CP answers CertificateSigned with the security extension's
+        // handler (the request without `certificateType` is also a valid 1.6J
+        // one): the chain becomes the 1.6J Charge Point certificate.
         let cp = ChargePoint::new(ChargePointConfig::for_version(OcppVersion::V16J)).unwrap();
         let resp = cp
             .handle_message(Message::Call(make_v201_certificate_signed(
@@ -14519,9 +14524,10 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            matches!(resp, Some(Message::CallError(_))),
-            "a 1.6J CP does not answer CertificateSigned with a CallResult, got: {resp:?}"
+            matches!(resp, Some(Message::CallResult(_))),
+            "the 1.6J security extension answers CertificateSigned, got: {resp:?}"
         );
+        assert!(cp.charge_point_certificate().await.is_some());
     }
 
     #[test]
@@ -19991,9 +19997,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v201_delete_certificate_is_v201_only() {
-        // A 1.6J CP has no DeleteCertificate handler (no per-use trust model), so
-        // the v201-only action is unrouted → CallError, never a CallResult.
+    async fn v201_delete_certificate_on_a_1_6j_station_is_the_security_extensions() {
+        // A 1.6J CP answers DeleteCertificate with the security extension's
+        // handler and its own store, where the certificate is not installed.
         let cp = ChargePoint::new(ChargePointConfig::for_version(OcppVersion::V16J)).unwrap();
         let hash = v201_command::v201_certificate_hash_data(
             InstallCertificateUseEnumType::CSMSRootCertificate,
@@ -20003,10 +20009,14 @@ mod tests {
             .handle_message(Message::Call(make_v201_delete_certificate(hash)))
             .await
             .unwrap();
-        assert!(
-            matches!(resp, Some(Message::CallError(_))),
-            "a 1.6J CP does not answer DeleteCertificate with a CallResult, got: {resp:?}"
-        );
+        match resp {
+            Some(Message::CallResult(result)) => {
+                assert_eq!(result.payload["status"], "NotFound");
+            }
+            other => {
+                panic!("the 1.6J security extension answers DeleteCertificate, got: {other:?}")
+            }
+        }
     }
 
     #[tokio::test]
@@ -20179,10 +20189,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v201_get_log_is_v201_only() {
+    async fn v201_get_log_on_a_1_6j_station_is_the_security_extensions() {
         use ocpp_types::v201::LogEnumType;
-        // A 1.6J CP has no GetLog handler, so the v201-only action is unrouted →
-        // CallError, never a CallResult.
+        // A 1.6J CP answers GetLog with the security extension's handler; the
+        // 2.0.1 upload state is left alone.
         let cp = ChargePoint::new(ChargePointConfig::for_version(OcppVersion::V16J)).unwrap();
         let resp = cp
             .handle_message(Message::Call(make_v201_get_log(
@@ -20192,9 +20202,10 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            matches!(resp, Some(Message::CallError(_))),
-            "a 1.6J CP does not answer GetLog with a CallResult, got: {resp:?}"
+            matches!(resp, Some(Message::CallResult(_))),
+            "the 1.6J security extension answers GetLog, got: {resp:?}"
         );
+        assert_eq!(cp.in_flight_log_upload().await, None);
     }
 
     // --- OCPP 2.0.1 UpdateFirmware (M7, issue #532) ------------------------
