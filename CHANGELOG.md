@@ -22,7 +22,9 @@ git tag and a GitHub Release; the crates are not published on crates.io (see [RE
 - Frames go on the wire as OCPP-J arrays: `[2, uniqueId, action, payload]`, `[3, uniqueId, payload]` and
   `[4, uniqueId, errorCode, errorDescription, errorDetails]`, decoded by their MessageTypeId. A CALLERROR
   without its trailing details is read with `{}`; any other shape is refused.
-- The OCPP 2.0.1 RPC error codes `RpcFrameworkError` and `MessageTypeNotSupported`.
+- The OCPP 2.0.1 RPC error codes `RpcFrameworkError` and `MessageTypeNotSupported`, and
+  `CallErrorCode::for_version`, which spells a malformed-payload code as the version does
+  (`FormationViolation` in 1.6J, `FormatViolation` in 2.0.1).
 - `OcppVersion::subprotocol()` and `OcppVersion::from_subprotocol()` map a version to and from its
   WebSocket subprotocol (`ocpp1.6`, `ocpp2.0.1`).
 - The OCPP-J envelope: CALL, CALLRESULT and CALLERROR frames, the full set of CALLERROR codes, and the
@@ -94,7 +96,9 @@ git tag and a GitHub Release; the crates are not published on crates.io (see [RE
   `handle_message`.
 - A malformed inbound CALL that still carries a message id is answered with a CALLERROR,
   `RpcFrameworkError` or `MessageTypeNotSupported` on 2.0.1 and `FormationViolation` or `GenericError` on
-  1.6J, by the server and the client alike. A malformed CALLRESULT or CALLERROR is not answered.
+  1.6J, by the server and the client alike. A malformed CALLRESULT or CALLERROR is not answered; a
+  malformed CALLRESULT fails the call waiting for it at once with `ProtocolViolation` instead of at its
+  timeout.
 
 #### CSMS builders and events (`ocpp-transport`)
 
@@ -297,6 +301,17 @@ The simulator speaks 2.0.1 when configured with `ChargePointConfig::for_version(
   only the setting it applies, `max_message_size` (build it with `with_max_message_size`). Its payload
   helpers no longer take a version.
 - `ChargePoint::new` refuses a `protocol_version` other than 1.6J and 2.0.1.
+- A 2.0.1 station whose CALL fails schema validation or decoding is answered `FormatViolation`, the
+  2.0.1 code, instead of the 1.6J `FormationViolation`; by the server, the dual listener and the
+  simulator.
+- A `DispatchHandler` bound to one version answers a CALL from a station that negotiated the other
+  with `NotSupported`, instead of reading it with the wrong version's handlers and schemas. This
+  matters for an `OcppServer::new` whose subprotocols were left at the default (both versions).
+- Simulator, 2.0.1: the `Updated(Authorized)` event of an authorization folded onto an open
+  transaction carries the authorizing `idToken`. An `Ended` for a transaction nobody authorized omits
+  `idToken`. `authorize_v201` caches only ISO 14443 tokens, the kind `authorize` presents.
+- Simulator: the `DataSigned` start and stop points are refused only for a 2.0.1 station; a 1.6J
+  station ignores the point lists.
 - `ChargePointConfig::tx_start_points` and `tx_stop_points` are the sets the station starts with: they seed
   the device-model variables `TxCtrlr.TxStartPoint` and `TxCtrlr.TxStopPoint`, and the station acts on the
   live value, which a CSMS can change.
@@ -348,6 +363,13 @@ The simulator speaks 2.0.1 when configured with `ChargePointConfig::for_version(
 
 Notable fixes made on the way to 1.0.0:
 
+- Simulator, 2.0.1: authorizing a vehicle detected in the bay but not yet plugged in moved the
+  transaction to `Charging` and energised the connector; the plug-in then read as the power path
+  opening and ended the transaction under a `PowerPathClosed` stop point. The authorization now keeps
+  the transaction `Idle`, and the plug-in reports `EVConnected` and starts charging. A state change that
+  waited while another ended the transaction no longer reports an `Updated` after the `Ended`.
+- Simulator, 1.6J: a `SignedUpdateFirmware` could cancel a rollout that had begun installing between
+  the decision and the start of the new rollout; the check is now made under one lock.
 - **Wire format.** Frames were serialized as JSON objects (`{"0":"CALL","1":"<id>",...}`), not the
   OCPP-J arrays every other implementation sends, so the server and the simulator only understood each
   other: a real charge point's frames were dropped as malformed, and a real CSMS could not read the

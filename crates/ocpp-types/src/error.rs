@@ -311,6 +311,23 @@ impl std::fmt::Display for CallErrorCode {
 }
 
 impl CallErrorCode {
+    /// This code as `version` spells it. A malformed payload is
+    /// `FormationViolation` in OCPP 1.6J and `FormatViolation` in OCPP 2.0.1;
+    /// every other code is returned unchanged.
+    #[must_use]
+    pub fn for_version(self, version: crate::OcppVersion) -> Self {
+        match self {
+            CallErrorCode::FormationViolation | CallErrorCode::FormatViolation => {
+                if version == crate::OcppVersion::V201 {
+                    CallErrorCode::FormatViolation
+                } else {
+                    CallErrorCode::FormationViolation
+                }
+            }
+            code => code,
+        }
+    }
+
     /// Convert to string as defined in OCPP spec
     pub fn as_str(&self) -> &'static str {
         match self {

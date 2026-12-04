@@ -278,6 +278,17 @@ async fn frames_written_by_another_implementation_are_understood() {
         .expect("a CALLERROR");
     assert_eq!(reply[2], "MessageTypeNotSupported", "{reply}");
 
+    // A payload its schema refuses is a format violation, spelled the way each
+    // version spells it.
+    let reply = send_raw(&mut v16, r#"[2, "m-5", "Heartbeat", {"extra": 1}]"#)
+        .await
+        .expect("a CALLERROR");
+    assert_eq!(reply[2], "FormationViolation", "{reply}");
+    let reply = send_raw(&mut v201, r#"[2, "m-6", "Heartbeat", {"extra": 1}]"#)
+        .await
+        .expect("a CALLERROR");
+    assert_eq!(reply[2], "FormatViolation", "{reply}");
+
     // A malformed response is never answered (that would loop), nor is text
     // with no MessageId to answer to. The session stays up.
     assert!(send_raw(&mut v201, r#"[3, "m-4"]"#).await.is_none());
@@ -375,4 +386,38 @@ async fn a_single_version_server_refuses_the_other_version_in_the_handshake() {
     );
 
     server.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_malformed_call_result_fails_the_call_at_once() {
+    let (server, _events, addr) = dual_server(Arc::new(Mutex::new(Vec::new()))).await;
+    let mut station = connect(addr, "CP-BAD", "ocpp1.6").await;
+    timeout(Duration::from_secs(2), async {
+        while !server.is_cp_connected("CP-BAD") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // The station answers the server's command with a CALLRESULT that has no
+    // payload. The call must fail now, not after `call_timeout` (30 s).
+    let answer = async {
+        let Some(Ok(WsMsg::Text(text))) = station.next().await else {
+            panic!("expected the server's CALL");
+        };
+        let frame: Value = serde_json::from_str(&text).unwrap();
+        let reply = json!([3, frame[1]]).to_string();
+        station.send(WsMsg::Text(reply)).await.unwrap();
+        station
+    };
+    let call = timeout(Duration::from_secs(5), server.clear_cache("CP-BAD"));
+    let (result, _station) = tokio::join!(call, answer);
+    let err = result
+        .expect("the call fails before its timeout")
+        .unwrap_err();
+    assert!(
+        matches!(err, OcppError::ProtocolViolation { .. }),
+        "expected ProtocolViolation, got {err:?}"
+    );
 }

@@ -81,6 +81,24 @@ impl DispatchHandler {
                 // the reference's `_raise_key_error` (issue #404). `None` for a
                 // version-generic dispatcher keeps the version-agnostic fallback.
                 let ocpp_version = self.dispatcher.ocpp_version();
+                // A dispatcher bound to one version must not serve a station that
+                // negotiated the other (an `OcppServer` whose subprotocols were
+                // not narrowed to it): its handlers and schemas would misread the
+                // CALL. `VersionRouter` and the builders never get here.
+                if let (Some(own), Some(station)) = (
+                    ocpp_version,
+                    context.and_then(|context| context.ocpp_version),
+                ) {
+                    if own != station {
+                        let error = OcppError::NotSupported {
+                            feature: format!(
+                                "{} (this handler serves OCPP {own}, the station speaks OCPP {station})",
+                                call.action
+                            ),
+                        };
+                        return Ok(Some(build_call_error(&unique_id, &error, Some(station))));
+                    }
+                }
                 let response = match self
                     .dispatcher
                     .dispatch_with_context(&call, call_context)
@@ -272,6 +290,41 @@ mod tests {
 
         let err = expect_call_error(handler.handle_message(call).await.unwrap());
         assert_eq!(err.error_code, CallErrorCode::InternalError);
+    }
+
+    /// A dispatcher bound to OCPP 1.6J refuses a CALL from a station that
+    /// negotiated 2.0.1 instead of reading it with 1.6J handlers and schemas.
+    #[tokio::test]
+    async fn a_one_version_dispatcher_refuses_a_station_of_the_other_version() {
+        let mut d = ActionDispatcher::new()
+            .with_validator(Arc::new(ocpp_messages::SchemaValidator::v16j()));
+        d.on(|_req: HeartbeatRequest| async move {
+            Ok(HeartbeatResponse {
+                current_time: Utc::now(),
+            })
+        });
+        let handler = DispatchHandler::new(Arc::new(d));
+        let call = Message::call("Heartbeat".to_string(), serde_json::json!({})).unwrap();
+
+        let v201 = MessageContext::new(uuid::Uuid::new_v4(), "CP-201", "ocpp2.0.1");
+        let err = expect_call_error(
+            handler
+                .handle_message_from(call.clone(), &v201)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(err.error_code, CallErrorCode::NotSupported);
+        assert!(
+            err.error_details.to_string().contains("OCPP 2.0.1"),
+            "{:?}",
+            err.error_details
+        );
+
+        let v16 = MessageContext::new(uuid::Uuid::new_v4(), "CP-16", "ocpp1.6");
+        assert!(matches!(
+            handler.handle_message_from(call, &v16).await.unwrap(),
+            Some(Message::CallResult(_))
+        ));
     }
 
     /// A `ValidationError` — the variant the schema validator (#37) returns —

@@ -304,7 +304,10 @@ pub enum TransportEvent {
 pub struct MessageContext {
     /// The transport connection the message arrived on.
     pub connection_id: Uuid,
-    /// The charge point id from the connect path `/ocpp/<id>`.
+    /// The charge point id from the connect path `/ocpp/<id>`. It is the id
+    /// the station *claims*: the server authenticates nobody, so authorize
+    /// per station only behind a proxy that checks the station's credentials
+    /// (OCPP security profiles 1 to 3) for this id.
     pub charge_point_id: String,
     /// The WebSocket subprotocol negotiated for the session, e.g. `ocpp1.6`.
     pub sub_protocol: String,

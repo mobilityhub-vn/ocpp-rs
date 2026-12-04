@@ -90,7 +90,12 @@ fn frame_elements<E: serde::de::Error>(
     }
     if !(min..=max).contains(&elements.len()) {
         return Err(E::custom(format!(
-            "{kind} frame: expected {max} elements, got {}",
+            "{kind} frame: expected {}, got {} elements",
+            if min == max {
+                format!("{max} elements")
+            } else {
+                format!("{min} to {max} elements")
+            },
             elements.len()
         )));
     }
@@ -437,8 +442,11 @@ impl<'de> Deserialize<'de> for CallErrorMessage {
             unique_id,
             error_code,
             error_description,
+            // Missing or `null` details read as the empty object the spec
+            // requires.
             error_details: it
                 .next()
+                .filter(|details| !details.is_null())
                 .unwrap_or_else(|| Value::Object(Default::default())),
         })
     }
@@ -611,11 +619,11 @@ impl RawMessage {
 /// and only the code→error mapping distinguishes known from unknown: a recognized
 /// code yields the typed [`OcppError::CallError`], while an out-of-spec code
 /// yields [`OcppError::ProtocolViolation`] — the Rust analog of the reference's
-/// `UnknownCallErrorCodeError`. The 12-code mapping is **not** duplicated here;
+/// `UnknownCallErrorCodeError`. The code mapping is **not** duplicated here;
 /// this reuses the #260-hardened [`RawMessage::into_message`] as the single
 /// source of truth by reshaping the parsed object into a [`RawMessage::CallError`].
 ///
-/// Returns `None` when `text` is not a CALLERROR object, or carries no string
+/// Returns `None` when `text` is not a CALLERROR array (`[4, ...]`), or carries no string
 /// `unique_id`/`error_code` — i.e. there is nothing to correlate — so the caller
 /// treats it as an undecodable frame exactly as it did before. `error_description`
 /// and `error_details` are best-effort: a peer that omits them still gets its

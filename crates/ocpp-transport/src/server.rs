@@ -309,10 +309,12 @@ impl OcppServer {
         //    validator, whose absence is the analog of the reference's
         //    `skip_schema_validation=True`. Ordering it before the connection
         //    check means a schema-invalid request surfaces as `SchemaViolation`
-        //    regardless of link state, matching the reference's
-        //    validate-before-`_send` ordering.
-        //    The validator is the one for the station's negotiated version, so
-        //    the routing handle is looked up first (without failing yet).
+        //    whether or not the station is connected, matching the reference's
+        //    validate-before-`_send` ordering, as long as the validator to use
+        //    is known: it is the one for the station's negotiated version, so
+        //    the routing handle is looked up first (without failing yet). On a
+        //    server with validators for both versions, a station that is not
+        //    connected has no version, and the call fails with `CpNotConnected`.
         let payload = serde_json::to_value(&request).map_err(OcppError::from)?;
         // Clone the handle out so no DashMap guard is held across the awaits
         // below (which could deadlock writers).
@@ -1046,6 +1048,26 @@ fn classify_frame(text: &str) -> Option<Message> {
     serde_json::from_str(text).ok()
 }
 
+/// The MessageId of a CALLRESULT that failed to decode (`[3, "<id>", ...]` of
+/// the wrong length), so the call waiting for it fails at once with
+/// [`OcppError::ProtocolViolation`] instead of at its timeout. `None` for any
+/// other text.
+pub(crate) fn malformed_call_result(text: &str) -> Option<(String, OcppError)> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let elements = value.as_array()?;
+    if elements.first()?.as_u64()? != u64::from(u8::from(ocpp_types::MessageType::CallResult)) {
+        return None;
+    }
+    let unique_id = elements.get(1)?.as_str()?.to_string();
+    let error = OcppError::ProtocolViolation {
+        message: format!(
+            "malformed CALLRESULT for '{unique_id}': expected 3 elements, got {}",
+            elements.len()
+        ),
+    };
+    Some((unique_id, error))
+}
+
 /// The CALLERROR that answers an inbound frame which did not decode, when the
 /// frame still carries a readable MessageId to answer to.
 ///
@@ -1313,6 +1335,9 @@ async fn handle_cp_socket(
                                     charge_point_id, unique_id
                                 );
                             }
+                        } else if let Some((unique_id, err)) = malformed_call_result(&text) {
+                            warn!("Malformed CALLRESULT from '{}'", charge_point_id);
+                            pending.reject(&unique_id, err);
                         } else if let Some(reply) = reply_to_undecodable_frame(&text, ocpp_version) {
                             warn!(
                                 "Malformed OCPP frame from '{}'; answering with a CALLERROR",
@@ -1456,6 +1481,12 @@ pub(crate) fn build_call_error(
             }
             _ => (CallErrorCode::InternalError, error.to_string(), None),
         };
+    // A malformed payload is `FormatViolation` on 2.0.1, `FormationViolation`
+    // on 1.6J.
+    let code = match ocpp_version {
+        Some(version) => code.for_version(version),
+        None => code,
+    };
     Message::call_error(unique_id.to_string(), code, description, details)
 }
 

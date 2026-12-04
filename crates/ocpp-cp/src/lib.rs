@@ -1211,7 +1211,9 @@ impl TransportMessageHandler for CpHandler {
         };
 
         let unique_id = call.unique_id.clone();
-        match self.dispatcher.read().await.dispatch(&call).await {
+        let dispatcher = self.dispatcher.read().await;
+        let version = dispatcher.ocpp_version();
+        match dispatcher.dispatch(&call).await {
             Ok(payload) => {
                 let result = CallResultMessage::new(unique_id, payload).map_err(|e| {
                     OcppError::Internal {
@@ -1221,7 +1223,7 @@ impl TransportMessageHandler for CpHandler {
                 Ok(Some(Message::CallResult(result)))
             }
             Err(e) => {
-                let (code, description) = ocpp_error_to_callerror_code(&e);
+                let (code, description) = ocpp_error_to_callerror_code(&e, version);
                 let err_msg = CallErrorMessage::new(unique_id, code, description, None);
                 Ok(Some(Message::CallError(err_msg)))
             }
@@ -1245,9 +1247,13 @@ impl TransportMessageHandler for CpHandler {
     }
 }
 
-/// Convert an `OcppError` to the appropriate OCPP CALLERROR code + description.
-fn ocpp_error_to_callerror_code(e: &OcppError) -> (CallErrorCode, String) {
-    match e {
+/// Convert an `OcppError` to the appropriate OCPP CALLERROR code + description,
+/// spelled as the station's `version` spells it (`FormatViolation` on 2.0.1).
+fn ocpp_error_to_callerror_code(
+    e: &OcppError,
+    version: Option<OcppVersion>,
+) -> (CallErrorCode, String) {
+    let (code, description) = match e {
         OcppError::NotSupported { feature } => (
             CallErrorCode::NotSupported,
             format!("Action '{}' not supported", feature),
@@ -1266,6 +1272,10 @@ fn ocpp_error_to_callerror_code(e: &OcppError) -> (CallErrorCode, String) {
         OcppError::Json { message } => (CallErrorCode::FormationViolation, message.clone()),
         OcppError::ProtocolViolation { message } => (CallErrorCode::ProtocolError, message.clone()),
         _ => (CallErrorCode::InternalError, e.to_string()),
+    };
+    match version {
+        Some(version) => (code.for_version(version), description),
+        None => (code, description),
     }
 }
 
@@ -11346,7 +11356,9 @@ impl TransportMessageHandler for ChargePoint {
         };
 
         let unique_id = call.unique_id.clone();
-        match self.dispatcher.read().await.dispatch(&call).await {
+        let dispatcher = self.dispatcher.read().await;
+        let version = dispatcher.ocpp_version();
+        match dispatcher.dispatch(&call).await {
             Ok(payload) => {
                 let result = CallResultMessage::new(unique_id, payload).map_err(|e| {
                     OcppError::Internal {
@@ -11356,7 +11368,7 @@ impl TransportMessageHandler for ChargePoint {
                 Ok(Some(Message::CallResult(result)))
             }
             Err(e) => {
-                let (code, description) = ocpp_error_to_callerror_code(&e);
+                let (code, description) = ocpp_error_to_callerror_code(&e, version);
                 let err_msg = CallErrorMessage::new(unique_id, code, description, None);
                 Ok(Some(Message::CallError(err_msg)))
             }

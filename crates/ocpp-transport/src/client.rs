@@ -1,8 +1,11 @@
 //! WebSocket client implementation for OCPP Charge Points
 
 use crate::{
-    error::TransportResult, pending::PendingCallMap, server::reply_to_undecodable_frame,
-    websocket::client::connect, ConnectionState, MessageHandler, TransportConfig, TransportEvent,
+    error::TransportResult,
+    pending::PendingCallMap,
+    server::{malformed_call_result, reply_to_undecodable_frame},
+    websocket::client::connect,
+    ConnectionState, MessageHandler, TransportConfig, TransportEvent,
 };
 use futures_util::{SinkExt, StreamExt};
 use ocpp_messages::Message;
@@ -223,6 +226,11 @@ impl WebSocketClient {
                                                     unique_id
                                                 );
                                             }
+                                        } else if let Some((unique_id, err)) =
+                                            malformed_call_result(&text)
+                                        {
+                                            warn!("Malformed CALLRESULT: {}", e);
+                                            pending_calls.reject(&unique_id, err);
                                         } else if let Some(reply) =
                                             reply_to_undecodable_frame(&text, ocpp_version)
                                         {
