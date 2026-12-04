@@ -874,9 +874,9 @@ impl SchemaValidator {
     ///
     /// 2.0.1 schemas are JSON Schema draft-06; `run_validation` detects
     /// the draft per-schema, so a `v201()` validator and a [`Self::v16j()`]
-    /// validator can coexist without interfering. Currently carries the
-    /// `BootNotification`, `Heartbeat`, `StatusNotification`, and
-    /// `GetVariables` schemas (M7); grows as more messages land.
+    /// validator can coexist without interfering. Carries the request and
+    /// response schema of every 2.0.1 message (the FINAL schemas bundled under
+    /// `schemas/v201`).
     pub fn v201() -> Self {
         let mut schemas = HashMap::with_capacity(SCHEMA_TEXTS_V201.len());
         for (name, text) in SCHEMA_TEXTS_V201 {

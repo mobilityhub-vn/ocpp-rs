@@ -468,13 +468,12 @@ pub struct ChargePointConfig {
     /// which provisioning payloads are built (see
     /// [`ChargePointConfig::v201_boot_notification_request`]).
     ///
-    /// Defaults to [`OcppVersion::V16J`], which leaves all existing behavior
-    /// unchanged. **Note:** the live message loop (boot handshake, heartbeat,
-    /// `StatusNotification`, transactions) currently speaks 1.6J regardless of
-    /// this field — end-to-end 2.0.1 runtime wiring is the slice-2 follow-up.
-    /// Setting [`OcppVersion::V201`] today changes the *offered subprotocol* to
-    /// `ocpp2.0.1` and unlocks the 2.0.1 provisioning builders, but does not yet
-    /// re-route the runtime; treat it as opt-in to an in-progress feature.
+    /// Defaults to [`OcppVersion::V16J`]. [`OcppVersion::V201`] switches the
+    /// whole runtime to 2.0.1: the boot handshake, heartbeat,
+    /// `StatusNotification`, transactions (as `TransactionEvent`) and every
+    /// CSMS command the simulator handles. Prefer
+    /// [`ChargePointConfig::for_version`], which keeps this field and the
+    /// offered subprotocol in step.
     ///
     /// `#[serde(default)]` so a persisted config predating this field still
     /// deserializes (to [`OcppVersion::V16J`]) rather than failing to load.
@@ -492,11 +491,13 @@ pub struct ChargePointConfig {
     /// transaction. Defaults to `[Energy.Active.Import.Register]`, matching the
     /// OCPP default for the `MeterValuesSampledData` configuration key.
     pub meter_value_measurands: Vec<Measurand>,
-    /// Connection retry interval in seconds
+    /// Reserved: not read in 1.0 (there is no automatic reconnect; call
+    /// [`ChargePoint::connect`] again). Seconds between connection attempts.
     pub connection_retry_interval: u64,
-    /// Maximum connection retry attempts
+    /// Reserved: not read in 1.0. Maximum connection attempts.
     pub max_connection_retries: u32,
-    /// Enable automatic reconnection
+    /// Reserved: not read in 1.0. Whether to reconnect automatically after
+    /// the link drops.
     pub auto_reconnect: bool,
     /// Timeout for individual OCPP CALL/CALLRESULT round-trips in seconds.
     /// Matches the Python reference default of 30 s (charge_point.py).

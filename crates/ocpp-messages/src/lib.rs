@@ -1,7 +1,10 @@
 //! # OCPP Messages
 //!
-//! This crate provides message definitions and serialization for OCPP protocol messages.
-//! It includes all message types for OCPP 1.6J and provides a foundation for OCPP 2.0.1.
+//! Typed request and response payloads for every OCPP 1.6J message (base spec
+//! and security extension, [`v16j`]) and every OCPP 2.0.1 message ([`v201`]),
+//! JSON-schema validation against the bundled official schemas
+//! ([`SchemaValidator`]), and the version-generic [`ActionDispatcher`] that
+//! routes an inbound CALL to its typed `@on` / `@after` handlers.
 
 pub mod dispatcher;
 pub mod schema_validation;
@@ -35,61 +38,6 @@ pub trait OcppAction: Serialize + for<'de> Deserialize<'de> + Send + Sync {
 
 /// Response trait for OCPP response messages
 pub trait OcppResponse: OcppAction {}
-
-/// Message handler trait for processing OCPP messages
-#[async_trait::async_trait]
-pub trait MessageHandler<T: OcppAction> {
-    type Error: std::error::Error + Send + Sync + 'static;
-
-    /// Handle an incoming message and return a response
-    async fn handle(&self, message: T) -> Result<T::Response, Self::Error>;
-}
-
-/// Message router for dispatching messages to appropriate handlers
-pub struct MessageRouter {
-    handlers: std::collections::HashMap<String, Box<dyn std::any::Any + Send + Sync>>,
-}
-
-impl MessageRouter {
-    /// Create a new message router
-    pub fn new() -> Self {
-        Self {
-            handlers: std::collections::HashMap::new(),
-        }
-    }
-
-    /// Register a handler for a specific message type
-    pub fn register_handler<T, H>(&mut self, handler: H)
-    where
-        T: OcppAction + 'static,
-        H: MessageHandler<T> + Send + Sync + 'static,
-    {
-        self.handlers
-            .insert(T::ACTION_NAME.to_string(), Box::new(handler));
-    }
-
-    /// Route a message to the appropriate handler
-    pub async fn route(&self, message: &Message) -> OcppResult<Message> {
-        match message {
-            Message::Call(call) => {
-                tracing::debug!("Routing call message: {}", call.action);
-                // TODO: Implement actual routing logic
-                Err(OcppError::NotSupported {
-                    feature: format!("Action: {}", call.action),
-                })
-            }
-            _ => Err(OcppError::ProtocolViolation {
-                message: "Only Call messages can be routed".to_string(),
-            }),
-        }
-    }
-}
-
-impl Default for MessageRouter {
-    fn default() -> Self {
-        Self::new()
-    }
-}
 
 /// Utilities for working with OCPP messages
 pub mod utils {
@@ -194,12 +142,6 @@ mod tests {
     impl OcppResponse for TestResponse {}
 
     #[test]
-    fn test_message_router_creation() {
-        let router = MessageRouter::new();
-        assert_eq!(router.handlers.len(), 0);
-    }
-
-    #[test]
     fn test_generate_message_id() {
         let id1 = utils::generate_message_id();
         let id2 = utils::generate_message_id();
@@ -301,23 +243,6 @@ mod tests {
                 assert!(message.contains("Invalid timestamp format"));
             }
             _ => panic!("Expected ValidationError"),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_message_router_unsupported_action() {
-        let router = MessageRouter::new();
-        let call = CallMessage::new("UnsupportedAction".to_string(), json!({})).unwrap();
-        let message = Message::Call(call);
-
-        let result = router.route(&message).await;
-        assert!(result.is_err());
-
-        match result.unwrap_err() {
-            OcppError::NotSupported { feature } => {
-                assert!(feature.contains("UnsupportedAction"));
-            }
-            _ => panic!("Expected NotSupported error"),
         }
     }
 }

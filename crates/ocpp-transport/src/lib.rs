@@ -27,6 +27,7 @@ pub use client::WebSocketClient;
 pub use dispatch_handler::DispatchHandler;
 pub use error::*;
 pub use pending::{PendingCallMap, PendingGuard};
+pub use server::OcppServer;
 
 use chrono::{DateTime, Utc};
 use ocpp_messages::Message;
@@ -61,7 +62,7 @@ pub struct TransportConfig {
     /// Dual-purpose by role:
     /// * **Client** ([`WebSocketClient`]) — the set offered to the CSMS in the
     ///   `Sec-WebSocket-Protocol` handshake header.
-    /// * **Server** ([`OcppServer`](crate::server::OcppServer)) — the set the
+    /// * **Server** ([`OcppServer`]) — the set the
     ///   CSMS *accepts*; the handshake negotiates the first entry (server
     ///   preference order) that the station also offered and rejects the
     ///   upgrade (HTTP 400) when the intersection is empty.
@@ -107,19 +108,26 @@ pub enum ConnectionState {
 /// Transport event
 #[derive(Debug, Clone)]
 pub enum TransportEvent {
-    /// Connection established
+    /// Connection established.
     Connected {
+        /// Id of the connection; later events for it carry the same id.
         connection_id: Uuid,
+        /// On the server ([`OcppServer`]): the **charge point id** taken from the
+        /// connect path `/ocpp/<id>` — the key to map `connection_id` to a
+        /// station, not a network address. On the client
+        /// ([`WebSocketClient`]): the URL it connected to.
         remote_addr: String,
     },
-    /// Connection closed
+    /// Connection closed (by either side, or by
+    /// [`OcppServer::cleanup_idle_connections`]).
     Disconnected { connection_id: Uuid, reason: String },
     /// Message received
     MessageReceived {
         connection_id: Uuid,
         message: Message,
     },
-    /// Message sent
+    /// Reserved: declared for symmetry with `MessageReceived` but not emitted
+    /// by the server or the client in 1.0.
     MessageSent {
         connection_id: Uuid,
         message_id: String,
@@ -245,7 +253,9 @@ pub enum TransportEvent {
         /// Firmware version, when the CP supplies one.
         firmware_version: Option<String>,
     },
-    /// Error occurred
+    /// Reserved: an asynchronous transport error. Not emitted by the server or
+    /// the client in 1.0 — failures surface as `Err` from the call that hit
+    /// them, or as a `Disconnected`.
     Error {
         connection_id: Option<Uuid>,
         error: TransportError,
@@ -316,9 +326,13 @@ impl ConnectionInfo {
 
     /// Check if connection is idle
     pub fn is_idle(&self, timeout: Duration) -> bool {
-        let now = chrono::Utc::now();
-        let idle_time = now.signed_duration_since(self.last_activity);
-        idle_time.num_seconds() as u64 > timeout.as_secs()
+        // Full precision: comparing whole seconds made any window under a
+        // second never expire. A `last_activity` in the future (clock step)
+        // does not count as idle.
+        chrono::Utc::now()
+            .signed_duration_since(self.last_activity)
+            .to_std()
+            .is_ok_and(|idle| idle > timeout)
     }
 }
 

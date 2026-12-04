@@ -188,15 +188,16 @@ What it does not do is listed next.
   and not read. `connection_timeout` bounds only the client's connect, and `enable_compression` has no
   effect (permessage-deflate is not negotiated).
 - **No Cargo features.** 1.0 has none; both OCPP versions, the client and the server are always compiled.
-- **No automatic idle eviction.** `OcppServer::cleanup_idle_connections` exists, but the server does not
-  call it and does not refresh `ConnectionInfo::last_activity`, so do not rely on it. Use a proxy or TCP
-  keep-alive for dead connections.
+- **Idle eviction is opt-in.** The server does not close quiet stations by itself. Call
+  `OcppServer::cleanup_idle_connections` periodically to close stations that sent no frame for twice
+  `TransportConfig::keep_alive_interval`; set that interval to at least half the heartbeat interval you
+  hand out, or a healthy station is closed between two heartbeats.
 - **No automatic reconnect in the simulator.** `auto_reconnect`, `connection_retry_interval` and
   `max_connection_retries` are present in `ChargePointConfig` but nothing reads them in 1.0.0. Call
   `connect()` again yourself.
-- **Event stream gaps.** `TransportEvent::MessageSent` and `TransportEvent::Error` are declared but the
-  server does not emit them. The `remote_addr` of `TransportEvent::Connected` on the server holds the
-  charge point id, not a network address.
+- **Event stream gaps.** `TransportEvent::MessageSent` and `TransportEvent::Error` are reserved and not
+  emitted. The `remote_addr` of `TransportEvent::Connected` on the server holds the charge point id (the
+  key to map a `connection_id` to a station), not a network address.
 - **Fixed connect path.** The server route is `/ocpp/<charge-point-id>`; a reverse proxy has to map to
   that path.
 - **2.0.1 transaction start and stop points.** `ChargePointConfig::tx_start_points` acts on

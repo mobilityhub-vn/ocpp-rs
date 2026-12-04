@@ -6,9 +6,7 @@
 //! serde with explicit camelCase renames and `skip_serializing_if` on every
 //! optional field so absent values never appear on the wire.
 //!
-//! It is the foundation slice for **M7 — OCPP 2.0.1**; today it carries what
-//! the core lifecycle messages (`BootNotification`, `Heartbeat`,
-//! `StatusNotification`, `Authorize`) need. Subsequent 2.0.1 messages extend it.
+//! It carries every enum and datatype the 2.0.1 messages use (M7).
 //!
 //! The definitions are split by *kind* — `enums` for the `*EnumType`s and
 //! `datatypes` for the shared struct datatypes — and re-exported here so the

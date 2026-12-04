@@ -823,7 +823,21 @@ impl OcppServer {
         .await
     }
 
-    /// Evict connections that have been idle for more than 2× the keep-alive interval.
+    /// Close connections from which no frame has arrived for more than 2× the
+    /// keep-alive interval ([`TransportConfig::keep_alive_interval`]).
+    ///
+    /// The server does not call this itself; a host that wants idle eviction
+    /// calls it periodically. Every inbound frame (text, ping, pong or binary)
+    /// refreshes a connection's [`last_activity`](crate::ConnectionInfo::last_activity),
+    /// so set `keep_alive_interval` to at least half the heartbeat interval the
+    /// CSMS hands out in `BootNotification`, or a quiet but healthy station is
+    /// closed between two heartbeats.
+    ///
+    /// A live session is closed by dropping its routing handle: its receive
+    /// loop then ends and runs the normal teardown (pending CSMS calls failed,
+    /// one [`TransportEvent::Disconnected`] emitted). A tracked connection with
+    /// no live session is dropped here and its `Disconnected` sent directly.
+    /// Returns the number of connections closed.
     pub async fn cleanup_idle_connections(&self) -> TransportResult<usize> {
         let timeout = self.config.keep_alive_interval * 2;
         let idle: Vec<Uuid> = self
@@ -833,11 +847,25 @@ impl OcppServer {
             .collect();
 
         for id in &idle {
-            self.connections.remove(id);
-            let _ = self.event_tx.send(TransportEvent::Disconnected {
-                connection_id: *id,
-                reason: "Idle timeout".to_string(),
-            });
+            let live_cp = self
+                .cp_handles
+                .iter()
+                .find_map(|h| (h.connection_id == *id).then(|| h.key().clone()));
+            match live_cp {
+                Some(cp_id) => {
+                    // Compare-and-remove, so a reconnect that replaced the handle
+                    // in the meantime is left alone.
+                    self.cp_handles
+                        .remove_if(&cp_id, |_, h| h.connection_id == *id);
+                }
+                None => {
+                    self.connections.remove(id);
+                    let _ = self.event_tx.send(TransportEvent::Disconnected {
+                        connection_id: *id,
+                        reason: "Idle timeout".to_string(),
+                    });
+                }
+            }
         }
 
         let removed = idle.len();
@@ -1026,6 +1054,13 @@ async fn handle_cp_socket(
             }
             // ── Inbound: frames from the charge point ─────────────────────────
             incoming = stream.next() => {
+                // Any frame from the station counts as activity for
+                // `cleanup_idle_connections`.
+                if let Some(Ok(_)) = &incoming {
+                    if let Some(mut info) = state.connections.get_mut(&connection_id) {
+                        info.update_activity();
+                    }
+                }
                 let text = match incoming {
                     Some(Ok(WsMessage::Text(t))) => t,
                     Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => break 'session,
@@ -1952,6 +1987,57 @@ mod tests {
         let removed = server.cleanup_idle_connections().await.unwrap();
         assert_eq!(removed, 1);
         assert_eq!(server.connection_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn idle_cleanup_spares_an_active_station_and_closes_a_silent_one() {
+        let config = TransportConfig {
+            keep_alive_interval: Duration::from_millis(100),
+            ..Default::default()
+        };
+        let (mut server, mut events) = OcppServer::new(config, Arc::new(EchoHandler));
+        server.start("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut ws = connect_cp(&server, addr, "CP-IDLE").await;
+
+        // Keep talking for longer than the idle window (2 × 100 ms): every
+        // frame refreshes the connection's activity, so it is not idle.
+        for _ in 0..6 {
+            let call = Message::call("Heartbeat".to_string(), serde_json::json!({})).unwrap();
+            ws.send(WsMsg::Text(serde_json::to_string(&call).unwrap()))
+                .await
+                .unwrap();
+            let _reply = timeout(Duration::from_secs(2), ws.next()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(server.cleanup_idle_connections().await.unwrap(), 0);
+        assert!(server.is_cp_connected("CP-IDLE"));
+
+        // Go quiet past the window: the session is closed for real.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(server.cleanup_idle_connections().await.unwrap(), 1);
+        let closed = timeout(Duration::from_secs(2), async {
+            loop {
+                match events.recv().await {
+                    Some(TransportEvent::Disconnected { .. }) => break true,
+                    Some(_) => continue,
+                    None => break false,
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(closed, "the idle session ran its teardown");
+        assert!(!server.is_cp_connected("CP-IDLE"));
+        assert_eq!(server.connection_count(), 0);
+        // The station sees its socket close.
+        let end = timeout(Duration::from_secs(2), ws.next()).await.unwrap();
+        assert!(matches!(
+            end,
+            None | Some(Ok(WsMsg::Close(_))) | Some(Err(_))
+        ));
+
+        server.stop().await.unwrap();
     }
 
     #[test]
