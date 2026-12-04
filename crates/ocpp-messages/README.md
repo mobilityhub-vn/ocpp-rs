@@ -16,13 +16,17 @@ on [`ocpp-types`](../ocpp-types).
   `validate_call_result(action, &payload)` return an `OcppError::SchemaViolation` whose keyword maps to a
   CALLERROR code. Build one validator and share it in an `Arc`.
 - **`ActionDispatcher`**: routes an inbound `CallMessage` to a typed handler. `on` registers the handler,
+  `on_with_context` one that also receives a `CallContext` (the charge point id, connection id and OCPP
+  version, filled in by `ocpp-transport`'s server),
   `after` and its variants (`after_with_id`, `after_with_response`, `after_with_id_and_response`) register
-  hooks that run after it, `on_skip_validation` opts one route out of validation, and `dispatch(&call)`
-  returns the serialized CALLRESULT payload. With a validator attached (`with_validator`) it validates the
+  hooks that run after it (`after_with_context` with the `CallContext`), `on_skip_validation` opts one
+  route out of validation, and `dispatch(&call)` (or `dispatch_with_context`) returns the serialized
+  CALLRESULT payload. With a validator attached (`with_validator`) it validates the
   inbound CALL and the outgoing response. An action nobody registered is answered `NotImplemented` or
   `NotSupported`, as the reference does.
 - **Helpers**: `utils::create_call`, `utils::create_call_with_id`, `ConfigurationValidator` (configuration
-  keys and values for 1.6J), `serialization` (message serializer and timestamp formatting).
+  keys and values for 1.6J), `serialization` (`MessageSerializer`: encode and decode OCPP-J text with a
+  per-version size limit and typed errors; timestamp formatting).
 
 ## Use
 
@@ -46,8 +50,10 @@ let response_payload = dispatcher.dispatch(&call).await?; // {"currentTime": "..
 
 ## Notes
 
-- A validator targets one version. Attach `SchemaValidator::v201()` for a 2.0.1 dispatcher; the dispatcher
-  then reports `2.0.1` in its `NotSupported` causes.
+- A validator targets one version (`SchemaValidator::for_version`, `ocpp_version()`). Attach
+  `SchemaValidator::v201()` for a 2.0.1 dispatcher; the dispatcher then reports `2.0.1` in its
+  `NotSupported` causes. To serve both versions, use one dispatcher per version behind
+  `ocpp-transport`'s `VersionRouter`.
 - 1.6J schemas are JSON Schema draft-04 and 2.0.1 schemas are draft-06; the validator detects the draft per
   schema.
 - The crate has no Cargo features. Both versions are always compiled.
