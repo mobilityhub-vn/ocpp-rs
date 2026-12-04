@@ -1,5 +1,5 @@
 [package]
-name = "ocpp-transport"
+name = "mobilityhub-ocpp-transport"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,12 +13,17 @@ description = "Transport layer implementation for OCPP protocol over WebSocket"
 keywords.workspace = true
 categories.workspace = true
 
+# The package is `mobilityhub-ocpp-transport` (RELEASING.md, "Publishing to crates.io");
+# the library keeps the import name `ocpp_transport`.
+[lib]
+name = "ocpp_transport"
+
 [lints]
 workspace = true
 
 [dependencies]
-ocpp-types = { path = "../ocpp-types", version = "1.0.0" }
-ocpp-messages = { path = "../ocpp-messages", version = "1.0.0" }
+mobilityhub-ocpp-types = { path = "../ocpp-types", version = "1.0.0" }
+mobilityhub-ocpp-messages = { path = "../ocpp-messages", version = "1.0.0" }
 tokio = { workspace = true }
 tokio-util = "0.7"
 tokio-stream = { workspace = true }

@@ -17,7 +17,7 @@ RUN apt-get update \
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
-RUN cargo build --release --locked -p ocpp-transport --example csms
+RUN cargo build --release --locked -p mobilityhub-ocpp-transport --example csms
 
 FROM debian:bookworm-slim AS runtime
 

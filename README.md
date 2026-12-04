@@ -42,14 +42,16 @@ All five crates live in this workspace and share one version number.
 
 ### Use the crates
 
-The crates are not published on crates.io in 1.0.0 (see [RELEASING.md](RELEASING.md) for why). Depend
-on them through git, with the same tag for every ocpp-rs crate you use:
+The crates are not published on crates.io in 1.0.0 (see [RELEASING.md](RELEASING.md)). Depend on them
+through git, with the same tag for every ocpp-rs crate you use. The packages are named
+`mobilityhub-ocpp-*`, because the plain `ocpp-types` name on crates.io belongs to another project; code
+imports them by their library names, `ocpp_types`, `ocpp_messages`, `ocpp_transport` and `ocpp_cp`:
 
 ```toml
 [dependencies]
-ocpp-transport = { git = "https://github.com/mobilityhub-vn/ocpp-rs", tag = "v1.0.0" }
-ocpp-messages  = { git = "https://github.com/mobilityhub-vn/ocpp-rs", tag = "v1.0.0" }
-ocpp-types     = { git = "https://github.com/mobilityhub-vn/ocpp-rs", tag = "v1.0.0" }
+mobilityhub-ocpp-transport = { git = "https://github.com/mobilityhub-vn/ocpp-rs", tag = "v1.0.0" }
+mobilityhub-ocpp-messages  = { git = "https://github.com/mobilityhub-vn/ocpp-rs", tag = "v1.0.0" }
+mobilityhub-ocpp-types     = { git = "https://github.com/mobilityhub-vn/ocpp-rs", tag = "v1.0.0" }
 ```
 
 The minimum supported Rust version is 1.88.
@@ -60,14 +62,14 @@ Start a CSMS that logs every `TransportEvent` it produces. One listener speaks o
 or `2.0.1`:
 
 ```sh
-cargo run -p ocpp-transport --example csms -- --version 1.6 --listen 127.0.0.1:9000
+cargo run -p mobilityhub-ocpp-transport --example csms -- --version 1.6 --listen 127.0.0.1:9000
 ```
 
 Charge points connect to `ws://127.0.0.1:9000/ocpp/<charge-point-id>`. In another terminal, run the
 simulator against it. It connects, boots, authorizes a tag, runs one short transaction and stops it:
 
 ```sh
-cargo run -p ocpp-cp --example charge_point -- --url ws://127.0.0.1:9000 --id CP001 --version 1.6
+cargo run -p mobilityhub-ocpp-cp --example charge_point -- --url ws://127.0.0.1:9000 --id CP001 --version 1.6
 ```
 
 For OCPP 2.0.1, start the CSMS with `--version 2.0.1` and the simulator with `--version 2.0.1`.
@@ -83,8 +85,8 @@ docker run --rm -p 9000:9000 ocpp-rs-csms
 Two smaller examples show how a host turns events into records:
 
 ```sh
-cargo run -p ocpp-transport --example csms_cdr        # charge detail record from a start/stop pair
-cargo run -p ocpp-transport --example csms_location   # location and EVSE inventory from boot and status events
+cargo run -p mobilityhub-ocpp-transport --example csms_cdr        # charge detail record from a start/stop pair
+cargo run -p mobilityhub-ocpp-transport --example csms_location   # location and EVSE inventory from boot and status events
 ```
 
 ### Embed a CSMS in your application

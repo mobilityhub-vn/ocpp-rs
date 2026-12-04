@@ -13,7 +13,8 @@ one version number. Numbers like `#259` are GitHub issue or pull request numbers
 ## [1.0.0] - 2026-12-05
 
 The first stable release. OCPP 1.6J and OCPP 2.0.1 are both supported. This version is distributed as a
-git tag and a GitHub Release; the crates are not published on crates.io (see [RELEASING.md](RELEASING.md)).
+git tag and a GitHub Release; the crates are not published on crates.io yet, but their packages are named
+for it, `mobilityhub-ocpp-*` (see [RELEASING.md](RELEASING.md)).
 
 ### Added
 
@@ -278,6 +279,13 @@ The simulator speaks 2.0.1 when configured with `ChargePointConfig::for_version(
 ### Changed
 
 - The workspace version is 1.0.0 and the repository URLs point at `mobilityhub-vn/ocpp-rs`.
+- The packages are renamed `mobilityhub-ocpp-types`, `mobilityhub-ocpp-messages`,
+  `mobilityhub-ocpp-transport` and `mobilityhub-ocpp-cp`, because `ocpp-types` on crates.io belongs to
+  another project. The library names are unchanged (`ocpp_types`, `ocpp_messages`, `ocpp_transport`,
+  `ocpp_cp`), so no `use` changes. A git dependency now names the package, as in
+  `mobilityhub-ocpp-transport = { git = "https://github.com/mobilityhub-vn/ocpp-rs", tag = "v1.0.0" }`
+  (or keeps its old key with `package = "mobilityhub-ocpp-transport"`), and `cargo -p` takes the new
+  names. The directories under `crates/` and `ocpp-conformance` keep their names.
 - The configuration structs `ChargePointConfig`, `TransportConfig`, `CentralSystemConfig` and
   `CentralSystemConfigV201` are `#[non_exhaustive]`, so later 1.x releases can add settings. Outside their
   crate, build them from `default()` (or `ChargePointConfig::for_version`) and assign the fields you need;
@@ -443,7 +451,8 @@ The full list, with reasons, is in the [README](README.md#known-limitations). In
 
 The mobility-hub monorepo vendors `ocpp-types` and parts of `ocpp-messages` through its
 `scripts/sync-ocpp-rs.sh`. The files it copies are `crates/ocpp-types/src/{lib,common,error,message,v16j}.rs`
-and `crates/ocpp-messages/src/{v16j,validation}.rs`. Changes in those files that a copy will see when it
+and `crates/ocpp-messages/src/{v16j,validation}.rs`; the package rename to `mobilityhub-ocpp-*` moves none
+of them. Changes in those files that a copy will see when it
 syncs to 1.0.0, from the history of those paths:
 
 - 1.6J types and messages: the `GetLog` response status type changed to `LogStatus` (#307); the

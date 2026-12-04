@@ -1,5 +1,5 @@
 [package]
-name = "ocpp-messages"
+name = "mobilityhub-ocpp-messages"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,11 +13,16 @@ description = "OCPP message definitions and serialization for all protocol versi
 keywords.workspace = true
 categories.workspace = true
 
+# The package is `mobilityhub-ocpp-messages` (RELEASING.md, "Publishing to crates.io");
+# the library keeps the import name `ocpp_messages`.
+[lib]
+name = "ocpp_messages"
+
 [lints]
 workspace = true
 
 [dependencies]
-ocpp-types = { path = "../ocpp-types", version = "1.0.0" }
+mobilityhub-ocpp-types = { path = "../ocpp-types", version = "1.0.0" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }

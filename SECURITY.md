@@ -37,7 +37,8 @@ credit you in the release notes if you want to be credited.
 
 ## Scope
 
-In scope: the library crates (`ocpp-types`, `ocpp-messages`, `ocpp-transport`) when used as documented:
+In scope: the library crates (`ocpp-types`, `ocpp-messages`, `ocpp-transport`, packaged as
+`mobilityhub-ocpp-types`, `mobilityhub-ocpp-messages` and `mobilityhub-ocpp-transport`) when used as documented:
 frame parsing and schema validation of untrusted input, the handshake and routing in `OcppServer`, and
 pending-call correlation. Resource exhaustion and panics reachable from a network peer count.
 

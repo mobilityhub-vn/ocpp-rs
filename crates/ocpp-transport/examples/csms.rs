@@ -6,14 +6,14 @@
 //! connect to `ws://<listen>/ocpp/<charge-point-id>`.
 //!
 //! ```text
-//! cargo run -p ocpp-transport --example csms -- --version 1.6 --listen 127.0.0.1:9000
-//! cargo run -p ocpp-transport --example csms -- --version 2.0.1 --listen 127.0.0.1:9001
+//! cargo run -p mobilityhub-ocpp-transport --example csms -- --version 1.6 --listen 127.0.0.1:9000
+//! cargo run -p mobilityhub-ocpp-transport --example csms -- --version 2.0.1 --listen 127.0.0.1:9001
 //! ```
 //!
 //! Then point the simulator at it:
 //!
 //! ```text
-//! cargo run -p ocpp-cp --example charge_point -- --url ws://127.0.0.1:9000 --id CP001 --version 1.6
+//! cargo run -p mobilityhub-ocpp-cp --example charge_point -- --url ws://127.0.0.1:9000 --id CP001 --version 1.6
 //! ```
 //!
 //! What it answers:

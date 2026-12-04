@@ -1,7 +1,8 @@
 # Releasing ocpp-rs
 
 This document is for maintainers. A release is a git tag `vX.Y.Z` on `main` plus a GitHub Release. Crates
-are not published to crates.io (see [Publishing to crates.io](#publishing-to-cratesio)).
+are not published to crates.io yet (see [Publishing to crates.io](#publishing-to-cratesio)), but their package
+names are chosen for it: `mobilityhub-ocpp-*`.
 
 All five crates inherit their version from `[workspace.package]` in the root `Cargo.toml`, so one edit
 bumps them all.
@@ -44,7 +45,7 @@ bumps them all.
    Read `$notes` before publishing; it should start with the "Added" or "Changed" heading of that version
    and end before the link references.
 9. **Check the tag from outside.** In a scratch project, depend on
-   `ocpp-transport = { git = "https://github.com/mobilityhub-vn/ocpp-rs", tag = "vX.Y.Z" }` and run
+   `mobilityhub-ocpp-transport = { git = "https://github.com/mobilityhub-vn/ocpp-rs", tag = "vX.Y.Z" }` and run
    `cargo check`.
 
 There is no release workflow in GitHub Actions. The repository's `GITHUB_TOKEN` does not have
@@ -57,26 +58,36 @@ them.
 ## Publishing to crates.io
 
 Version 1.0.0 is **not** published to crates.io, and every crate has `publish = false` (set once in
-`[workspace.package]` and inherited with `publish.workspace = true`). The reason is the name: `ocpp-types`
-is already taken on crates.io by an unrelated project (checked on 2026-12-04: version 0.3.0, repository
-`flowionab/ocpp-types`). At that date the names `ocpp-messages`, `ocpp-transport`, `ocpp-cp` and
-`ocpp-conformance` were not registered.
+`[workspace.package]` and inherited with `publish.workspace = true`). Publishing cannot be undone, so it
+waits for the owner's decision.
 
-Whether and under which names to publish is the owner's decision. A future publish would need:
+The names are chosen (owner, 2026-12-05). `ocpp-types` is taken on crates.io by an unrelated project
+(version 0.3.0, repository `flowionab/ocpp-types`), and `ocpp-rs` too (`ocpp_rs`, another project), so
+the packages carry the organization's prefix while the library (import) names stay as they were:
 
-1. A name for the first crate: obtain `ocpp-types` from its owner, or rename the crate (for example to a
-   prefix of the project's own) and update every `ocpp-types = { path = ... }` dependency and every `use
-   ocpp_types::` in the workspace. Check that all the new names are free at the time.
+| Directory | Package | Import name |
+| --- | --- | --- |
+| `crates/ocpp-types` | `mobilityhub-ocpp-types` | `ocpp_types` |
+| `crates/ocpp-messages` | `mobilityhub-ocpp-messages` | `ocpp_messages` |
+| `crates/ocpp-transport` | `mobilityhub-ocpp-transport` | `ocpp_transport` |
+| `crates/ocpp-cp` | `mobilityhub-ocpp-cp` | `ocpp_cp` |
+| `crates/ocpp-conformance` | `ocpp-conformance` (never published) | `ocpp_conformance` |
+
+All four `mobilityhub-ocpp-*` names were free on 2026-12-05. Each crate's `[lib] name` keeps the import
+name, so no `use` changes with the package name. To publish:
+
+1. Check again that the four names are free, and log in with `cargo login` using a crates.io token of the
+   owner's.
 2. Remove `publish = false` from `[workspace.package]`, except that `ocpp-conformance` stays unpublished:
    set `publish = false` on that crate itself instead of inheriting it.
-3. Path dependencies between crates must carry a `version` next to the `path`, as in
-   `ocpp-types = { path = "../ocpp-types", version = "1.0.0" }`. Check that every one does, and keep the
-   version in step with the workspace version on every bump, or the publish is rejected.
+3. Path dependencies between published crates must carry a `version` next to the `path`, as in
+   `mobilityhub-ocpp-types = { path = "../ocpp-types", version = "1.0.0" }`. Check that every one does,
+   and keep the version in step with the workspace version on every bump, or the publish is rejected.
 4. Publish in dependency order, waiting for the registry index to show each crate before the next:
-   `ocpp-types`, then `ocpp-messages`, then `ocpp-transport`, then `ocpp-cp`. Run `cargo publish --dry-run
-   -p <crate>` first for each.
+   `mobilityhub-ocpp-types`, then `mobilityhub-ocpp-messages`, then `mobilityhub-ocpp-transport`, then
+   `mobilityhub-ocpp-cp`. Run `cargo publish --dry-run -p <package>` first for each.
 5. Publishing cannot be undone (a version can be yanked, not deleted), so do it from a tagged, merged
-   commit and add the install snippet to the README in the same release.
+   commit and add the crates.io install snippet to the README in the same release.
 
 ## Downstream copies
 

@@ -27,7 +27,7 @@ enums of OCPP 1.6J and OCPP 2.0.1. It has no networking and no schema validation
 ## Use
 
 ```toml
-ocpp-types = { git = "https://github.com/mobilityhub-vn/ocpp-rs", tag = "v1.0.0" }
+mobilityhub-ocpp-types = { git = "https://github.com/mobilityhub-vn/ocpp-rs", tag = "v1.0.0" }
 ```
 
 ```rust,ignore

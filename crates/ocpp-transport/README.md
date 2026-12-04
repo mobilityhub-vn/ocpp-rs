@@ -47,7 +47,7 @@ and ready-made CSMS builders. It builds on [`ocpp-types`](../ocpp-types) and
 ## Use
 
 ```toml
-ocpp-transport = { git = "https://github.com/mobilityhub-vn/ocpp-rs", tag = "v1.0.0" }
+mobilityhub-ocpp-transport = { git = "https://github.com/mobilityhub-vn/ocpp-rs", tag = "v1.0.0" }
 ```
 
 ```rust,ignore
@@ -80,7 +80,7 @@ let (mut server, mut events) = central_system_service_dual(
 );
 ```
 
-Examples (`cargo run -p ocpp-transport --example <name>`): `csms` (demo CSMS, `--version 1.6|2.0.1`,
+Examples (`cargo run -p mobilityhub-ocpp-transport --example <name>`): `csms` (demo CSMS, `--version 1.6|2.0.1`,
 `--listen ADDR`), `csms_cdr`, `csms_location`.
 
 ## Not included

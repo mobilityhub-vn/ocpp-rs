@@ -48,7 +48,7 @@ against them. A pull request must be green before it is merged.
 | Lint | `cargo fmt --all -- --check`, then `cargo clippy --workspace --all-targets --all-features -- -D warnings`, on the pinned toolchain **1.99.0** | `cargo +1.99.0 fmt --all -- --check` and `cargo +1.99.0 clippy --workspace --all-targets --all-features -- -D warnings` |
 | Test Suite | `cargo test --workspace --all-features` on stable, beta and nightly (nightly may fail without failing the run), plus `cargo test --workspace --doc --all-features` on stable | `cargo test --workspace --all-features` |
 | Code Coverage | `cargo tarpaulin --workspace --all-features`, uploaded to Codecov (a failed upload does not fail the job) | optional |
-| Security Audit | `cargo audit` through `rustsec/audit-check`; ignored advisories are in `.cargo/audit.toml` | `cargo install cargo-audit && cargo audit` |
+| Security Audit | `cargo audit --deny unsound --deny yanked` on the committed `Cargo.lock`; ignored advisories are in `.cargo/audit.toml` | `cargo install cargo-audit && cargo audit --deny unsound --deny yanked` |
 | Documentation | `cargo doc --workspace --all-features --no-deps --document-private-items` with `RUSTDOCFLAGS="--deny warnings"`, on the pinned toolchain 1.99.0 (#593) | `RUSTDOCFLAGS="--deny warnings" cargo +1.99.0 doc --workspace --all-features --no-deps --document-private-items` |
 | MSRV | `cargo check --workspace --all-targets --all-features` on 1.88.0 | `cargo +1.88.0 check --workspace --all-targets --all-features` |
 | Conformance | `cargo test --package ocpp-conformance --all-features` | `cargo test -p ocpp-conformance` |

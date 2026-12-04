@@ -962,6 +962,92 @@ dependencies = [
 ]
 
 [[package]]
+name = "mobilityhub-ocpp-cp"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "dashmap",
+ "futures",
+ "futures-util",
+ "mobilityhub-ocpp-messages",
+ "mobilityhub-ocpp-transport",
+ "mobilityhub-ocpp-types",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-test",
+ "tokio-tungstenite 0.20.1",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "mobilityhub-ocpp-messages"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "jsonschema",
+ "mobilityhub-ocpp-types",
+ "proptest",
+ "serde",
+ "serde_json",
+ "serde_test",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "mobilityhub-ocpp-transport"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "bytes",
+ "chrono",
+ "dashmap",
+ "futures",
+ "futures-util",
+ "hyper",
+ "mobilityhub-ocpp-messages",
+ "mobilityhub-ocpp-types",
+ "pin-project",
+ "proptest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-stream",
+ "tokio-tungstenite 0.20.1",
+ "tokio-util",
+ "tracing",
+ "tungstenite 0.20.1",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "mobilityhub-ocpp-types"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "proptest",
+ "serde",
+ "serde_json",
+ "serde_test",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
 name = "native-tls"
 version = "0.2.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1080,10 +1166,10 @@ dependencies = [
  "async-trait",
  "chrono",
  "futures-util",
- "ocpp-cp",
- "ocpp-messages",
- "ocpp-transport",
- "ocpp-types",
+ "mobilityhub-ocpp-cp",
+ "mobilityhub-ocpp-messages",
+ "mobilityhub-ocpp-transport",
+ "mobilityhub-ocpp-types",
  "proptest",
  "serde",
  "serde_json",
@@ -1091,92 +1177,6 @@ dependencies = [
  "tokio",
  "tokio-tungstenite 0.20.1",
  "tracing",
-]
-
-[[package]]
-name = "ocpp-cp"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "chrono",
- "dashmap",
- "futures",
- "futures-util",
- "ocpp-messages",
- "ocpp-transport",
- "ocpp-types",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tokio-test",
- "tokio-tungstenite 0.20.1",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "ocpp-messages"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "chrono",
- "jsonschema",
- "ocpp-types",
- "proptest",
- "serde",
- "serde_json",
- "serde_test",
- "thiserror",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "ocpp-transport"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "axum",
- "bytes",
- "chrono",
- "dashmap",
- "futures",
- "futures-util",
- "hyper",
- "ocpp-messages",
- "ocpp-types",
- "pin-project",
- "proptest",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tokio-stream",
- "tokio-tungstenite 0.20.1",
- "tokio-util",
- "tracing",
- "tungstenite 0.20.1",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "ocpp-types"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "chrono",
- "proptest",
- "serde",
- "serde_json",
- "serde_test",
- "thiserror",
- "uuid",
 ]
 
 [[package]]

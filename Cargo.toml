@@ -16,8 +16,9 @@ authors = ["ocpp-rs contributors"]
 license = "MIT"
 repository = "https://github.com/mobilityhub-vn/ocpp-rs"
 homepage = "https://github.com/mobilityhub-vn/ocpp-rs"
-# Not on crates.io in 1.0: the name `ocpp-types` is taken there by an unrelated
-# project, so 1.0 ships as the git tag `v1.0.0` (see RELEASING.md).
+# Not on crates.io in 1.0: 1.0 ships as the git tag `v1.0.0`. The packages are
+# named `mobilityhub-ocpp-*` so they can be published later under names that
+# were free (`ocpp-types` belongs to another project); see RELEASING.md.
 publish = false
 description = "A modern, production-grade OCPP implementation in Rust"
 keywords = ["ocpp", "ev", "charging", "websocket", "electric-vehicle"]

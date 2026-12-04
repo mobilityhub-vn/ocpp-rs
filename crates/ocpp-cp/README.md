@@ -60,7 +60,7 @@ CSMS in development and CI. It is not meant to run on real charging hardware.
 ## Use
 
 ```toml
-ocpp-cp = { git = "https://github.com/mobilityhub-vn/ocpp-rs", tag = "v1.0.0" }
+mobilityhub-ocpp-cp = { git = "https://github.com/mobilityhub-vn/ocpp-rs", tag = "v1.0.0" }
 ```
 
 ```rust,ignore
@@ -82,7 +82,7 @@ cp.stop_transaction(tx, 1_000, Reason::Local).await?;
 cp.disconnect().await?;
 ```
 
-Example: `cargo run -p ocpp-cp --example charge_point -- --url ws://127.0.0.1:9000 --id CP001 --version 1.6`
+Example: `cargo run -p mobilityhub-ocpp-cp --example charge_point -- --url ws://127.0.0.1:9000 --id CP001 --version 1.6`
 (or `--version 2.0.1`) against the demo CSMS.
 
 ## Limits
