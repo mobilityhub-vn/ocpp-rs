@@ -7,7 +7,9 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "OCPP ocpp-cp implementation"
+publish.workspace = true
+readme = "README.md"
+description = "OCPP Charge Point simulator speaking OCPP 1.6J and 2.0.1 over WebSocket"
 keywords.workspace = true
 categories.workspace = true
 
@@ -15,9 +17,9 @@ categories.workspace = true
 workspace = true
 
 [dependencies]
-ocpp-types = { path = "../ocpp-types" }
-ocpp-messages = { path = "../ocpp-messages" }
-ocpp-transport = { path = "../ocpp-transport" }
+ocpp-types = { path = "../ocpp-types", version = "1.0.0" }
+ocpp-messages = { path = "../ocpp-messages", version = "1.0.0" }
+ocpp-transport = { path = "../ocpp-transport", version = "1.0.0" }
 tokio = { workspace = true, features = ["full"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

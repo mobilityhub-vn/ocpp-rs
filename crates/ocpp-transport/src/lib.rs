@@ -49,9 +49,12 @@ pub struct TransportConfig {
     pub call_timeout: Duration,
     /// Keep-alive interval
     pub keep_alive_interval: Duration,
-    /// Maximum number of pending messages
+    /// Reserved: not read in 1.0. Outbound queues are unbounded `mpsc`
+    /// channels; the field is kept so a later release can bound them without
+    /// breaking struct-literal construction.
     pub message_buffer_size: usize,
-    /// Enable message compression
+    /// Reserved: has no effect in 1.0. WebSocket `permessage-deflate` is not
+    /// negotiated by the client or the server.
     pub enable_compression: bool,
     /// OCPP-J WebSocket subprotocol identifiers.
     ///

@@ -9,13 +9,16 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 rust-version = "1.88"
 authors = ["ocpp-rs contributors"]
 license = "MIT"
-repository = "https://github.com/ocpp-rs/ocpp-rs"
-homepage = "https://github.com/ocpp-rs/ocpp-rs"
+repository = "https://github.com/mobilityhub-vn/ocpp-rs"
+homepage = "https://github.com/mobilityhub-vn/ocpp-rs"
+# Not on crates.io in 1.0: the name `ocpp-types` is taken there by an unrelated
+# project, so 1.0 ships as the git tag `v1.0.0` (see RELEASING.md).
+publish = false
 description = "A modern, production-grade OCPP implementation in Rust"
 keywords = ["ocpp", "ev", "charging", "websocket", "electric-vehicle"]
 categories = ["network-programming", "simulation", "web-programming::websocket"]
