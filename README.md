@@ -42,17 +42,21 @@ All five crates live in this workspace and share one version number.
 
 ### Use the crates
 
-The crates are not published on crates.io in 1.0.0 (see [RELEASING.md](RELEASING.md)). Depend on them
-through git, with the same tag for every ocpp-rs crate you use. The packages are named
-`mobilityhub-ocpp-*`, because the plain `ocpp-types` name on crates.io belongs to another project; code
-imports them by their library names, `ocpp_types`, `ocpp_messages`, `ocpp_transport` and `ocpp_cp`:
+The crates are on crates.io from 1.0.1. The packages are named `mobilityhub-ocpp-*`, because the plain
+`ocpp-types` name on crates.io belongs to another project; code imports them by their library names,
+`ocpp_types`, `ocpp_messages`, `ocpp_transport` and `ocpp_cp`. Use the same version for every ocpp-rs
+crate:
 
 ```toml
 [dependencies]
-mobilityhub-ocpp-transport = { git = "https://github.com/mobilityhub-vn/ocpp-rs", tag = "v1.0.0" }
-mobilityhub-ocpp-messages  = { git = "https://github.com/mobilityhub-vn/ocpp-rs", tag = "v1.0.0" }
-mobilityhub-ocpp-types     = { git = "https://github.com/mobilityhub-vn/ocpp-rs", tag = "v1.0.0" }
+mobilityhub-ocpp-transport = "1.0"
+mobilityhub-ocpp-messages  = "1.0"
+mobilityhub-ocpp-types     = "1.0"
 ```
+
+To follow a tag in git instead, write
+`mobilityhub-ocpp-transport = { git = "https://github.com/mobilityhub-vn/ocpp-rs", tag = "v1.0.1" }`
+(and the same for the others). 1.0.0 exists only as the git tag `v1.0.0`.
 
 The minimum supported Rust version is 1.88.
 

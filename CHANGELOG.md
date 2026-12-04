@@ -10,6 +10,25 @@ one version number. Numbers like `#259` are GitHub issue or pull request numbers
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-05
+
+The first release on crates.io. The code is the same as 1.0.0.
+
+### Added
+
+- The four library and simulator crates are published on crates.io as `mobilityhub-ocpp-types`,
+  `mobilityhub-ocpp-messages`, `mobilityhub-ocpp-transport` and `mobilityhub-ocpp-cp`. `ocpp-conformance`
+  stays unpublished. Code still imports them as `ocpp_types`, `ocpp_messages`, `ocpp_transport` and
+  `ocpp_cp`.
+- Each published crate carries the MIT `LICENSE` file.
+- CI job "Package (crates.io dry run)": `cargo publish --dry-run` of the four crates on every pull request,
+  so a change that breaks packaging fails before a release.
+
+### Changed
+
+- The install snippets in the READMEs use crates.io versions (`mobilityhub-ocpp-transport = "1.0"`). A git
+  dependency on a tag still works; 1.0.0 exists only as the git tag `v1.0.0`.
+
 ## [1.0.0] - 2026-12-05
 
 The first stable release. OCPP 1.6J and OCPP 2.0.1 are both supported. This version is distributed as a
@@ -474,5 +493,6 @@ syncs to 1.0.0, from the history of those paths:
 To list every commit that touched the copied paths since the last sync, run
 `git log --oneline <last-synced-commit>..v1.0.0 -- crates/ocpp-types/src crates/ocpp-messages/src/v16j.rs crates/ocpp-messages/src/validation.rs`.
 
-[Unreleased]: https://github.com/mobilityhub-vn/ocpp-rs/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/mobilityhub-vn/ocpp-rs/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/mobilityhub-vn/ocpp-rs/releases/tag/v1.0.1
 [1.0.0]: https://github.com/mobilityhub-vn/ocpp-rs/releases/tag/v1.0.0

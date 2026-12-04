@@ -31,7 +31,7 @@ on [`ocpp-types`](../ocpp-types).
 ## Use
 
 ```toml
-mobilityhub-ocpp-messages = { git = "https://github.com/mobilityhub-vn/ocpp-rs", tag = "v1.0.0" }
+mobilityhub-ocpp-messages = "1.0"
 ```
 
 ```rust,ignore
