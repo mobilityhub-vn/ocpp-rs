@@ -42,7 +42,18 @@ CSMS in development and CI. It is not meant to run on real charging hardware.
   (`MemberList`, read-write): a CSMS reads and changes them with `GetVariables` and `SetVariables`
   (`DataSigned` and unknown members are `Rejected`), and they appear in `GetBaseReport` and `GetReport`.
 - **Handled CSMS commands**: for 1.6J the core, reservation, smart charging, local list, firmware,
-  diagnostics and trigger commands; for 2.0.1 the handlers listed in the [CHANGELOG](../../CHANGELOG.md).
+  diagnostics and trigger commands, and the security extension (see below); for 2.0.1 the handlers listed in
+  the [CHANGELOG](../../CHANGELOG.md).
+- **1.6J security extension** (security whitepaper edition 2), on a 1.6J station only:
+  `CertificateSigned`, `InstallCertificate`, `GetInstalledCertificateIds`, `DeleteCertificate`,
+  `ExtendedTriggerMessage`, `GetLog` and `SignedUpdateFirmware` have real behaviour and the spec status
+  values. `GetLog` and `SignedUpdateFirmware` answer first and then stream `LogStatusNotification` and
+  `SignedFirmwareStatusNotification`, each carrying the `requestId`, from the command consumer task (a handler
+  never waits for the CSMS). To originate messages: `sign_certificate()`,
+  `security_event_notification(event_type, tech_info)`, `send_log_status_notification(status, request_id)` and
+  `send_signed_firmware_status_notification(status, request_id)`; each returns `OcppError::NotSupported` on a
+  2.0.1 station. `security_log()` is the rolling log of security events. There is no PKI: certificates are
+  judged on their PEM form and hashes are placeholders, as on the 2.0.1 side.
 - **Modules**: `auth_cache`, `local_list`, `charging_profiles`, `composite`, `connector`, `state_machine`,
   and `v201_*` stores for the device model, certificates, display messages, firmware and so on.
 
@@ -86,5 +97,8 @@ Example: `cargo run -p ocpp-cp --example charge_point -- --url ws://127.0.0.1:90
   `plug_in_cable`); the simulator has no EV or contactor of its own that changes state. The periodic
   `Updated` sample still reports `chargingState = Charging` whatever the injected state.
 - `SetMonitoringBase` is stored but changes nothing; `HardWiredOnly` is answered `NotSupported`.
+- The 1.6J security extension has no PKI and no secure channel: no X.509 chain, firmware signature or
+  validity period is verified, security profiles 1 to 3 are not implemented on the WebSocket, and
+  `InstallRebooting` is never produced. Security events are not queued while the link is down.
 
 Back to the [ocpp-rs README](../../README.md). MIT licensed.

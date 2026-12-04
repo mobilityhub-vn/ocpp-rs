@@ -105,6 +105,31 @@ git tag and a GitHub Release; the crates are not published on crates.io (see [RE
   routing (#102), `GetDiagnostics` and `UpdateFirmware` with their status notifications (#69, #70).
 - Fault injection for failed diagnostics uploads, firmware downloads and installations, and connector
   unlock outcomes (#83).
+- The OCPP 1.6J security extension (security whitepaper edition 2), registered for 1.6J stations only.
+  `CertificateSigned` validates the chain, installs it as the Charge Point certificate and clears the
+  pending `SignCertificate`; a bad chain is `Rejected` and raises `InvalidChargePointCertificate`.
+  `InstallCertificate`, `GetInstalledCertificateIds` and `DeleteCertificate` keep a store of Central
+  System and Manufacturer roots, honour `CertificateStoreMaxLength` and `AdditionalRootCertificateCheck`,
+  and refuse to delete the Charge Point certificate or the last Central System root on a `wss://` link.
+- `ExtendedTriggerMessage` with all seven triggers (`BootNotification`, `LogStatusNotification`,
+  `FirmwareStatusNotification`, `Heartbeat`, `MeterValues`, `SignChargePointCertificate`,
+  `StatusNotification`); an unknown connector is `Rejected`. The triggered message is sent by the command
+  consumer, so the handler never waits for the CSMS.
+- `GetLog` answers `Accepted`, `AcceptedCanceled` or `Rejected` with a file name and then streams
+  `LogStatusNotification` (`Uploading`, `Uploaded`, or `UploadFailure` under `log_upload_should_fail`) with
+  the request's `requestId`. `SignedUpdateFirmware` answers `Accepted`, `AcceptedCanceled`, `Rejected`,
+  `InvalidCertificate` or `RevokedCertificate`, then streams `SignedFirmwareStatusNotification` from
+  `DownloadScheduled` and `Downloading` to `Installed` (or `DownloadFailed`, `InvalidSignature`,
+  `InstallationFailed`), honouring `retrieveDateTime` and `installDateTime`, followed by the
+  `FirmwareUpdated` security event.
+- `ChargePoint::sign_certificate()`, `security_event_notification(event_type, tech_info)`,
+  `send_log_status_notification(status, request_id)` and
+  `send_signed_firmware_status_notification(status, request_id)`, each returning
+  `OcppError::NotSupported` on a 2.0.1 station. `security_log()` returns a rolling log of the security
+  events, `revoke_firmware_signing_certificate(pem)` feeds the firmware certificate revocation list, and
+  `installed_root_certificates(use)` and `charge_point_certificate()` read the certificate store.
+- The read-only configuration keys `CertificateStoreMaxLength`, `CertificateSignedMaxChainSize` and
+  `AdditionalRootCertificateCheck`.
 
 #### Charge Point simulator, OCPP 2.0.1 (`ocpp-cp`)
 

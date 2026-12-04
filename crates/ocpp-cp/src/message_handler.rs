@@ -86,12 +86,31 @@ impl ConfigurationStore {
             "true".to_string(),
         );
 
+        // OCPP 1.6J Security extension keys (security whitepaper edition 2 §7),
+        // all accessibility `R`: fixed capabilities of the certificate store that
+        // the security-extension handlers read (see `v16j_certificates`).
+        keys.insert(
+            "AdditionalRootCertificateCheck".to_string(),
+            "false".to_string(),
+        );
+        keys.insert(
+            "CertificateSignedMaxChainSize".to_string(),
+            crate::v16j_certificates::DEFAULT_CERTIFICATE_SIGNED_MAX_CHAIN_SIZE.to_string(),
+        );
+        keys.insert(
+            "CertificateStoreMaxLength".to_string(),
+            crate::v16j_certificates::DEFAULT_CERTIFICATE_STORE_MAX_LENGTH.to_string(),
+        );
+
         // Mark some keys as read-only
         readonly_keys.insert("NumberOfConnectors".to_string());
         readonly_keys.insert("SupportedFeatureProfiles".to_string());
         // LocalAuthListMaxLength is a fixed CP capability, not a tunable
         // (OCPP 1.6J §9): a CSMS may read it but not change it.
         readonly_keys.insert("LocalAuthListMaxLength".to_string());
+        readonly_keys.insert("AdditionalRootCertificateCheck".to_string());
+        readonly_keys.insert("CertificateSignedMaxChainSize".to_string());
+        readonly_keys.insert("CertificateStoreMaxLength".to_string());
 
         Self {
             keys,
