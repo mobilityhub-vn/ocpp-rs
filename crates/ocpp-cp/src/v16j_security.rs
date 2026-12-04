@@ -427,7 +427,16 @@ impl SecurityEnv {
         if accepted {
             // `begin` cancels a displaced rollout's timer. A retry of the
             // running rollout (`displaced == this id`) starts no second stream.
-            let displaced = firmware.begin(req.request_id).await;
+            // The check that the running rollout is not installing is repeated
+            // under the store's lock: it may have begun since the decision.
+            let displaced = match firmware.begin_unless_installing(req.request_id).await {
+                Ok(displaced) => displaced,
+                Err(_installing) => {
+                    return SignedUpdateFirmwareResponse {
+                        status: UpdateFirmwareStatus::Rejected,
+                    };
+                }
+            };
             if displaced != Some(req.request_id)
                 && !self.queue(SecurityCommand::SignedFirmware {
                     request_id: req.request_id,

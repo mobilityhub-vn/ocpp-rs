@@ -175,6 +175,28 @@ struct State {
     last: Option<(FirmwareStatus, Option<i32>)>,
 }
 
+/// The body of [`V16jSignedFirmwareStore::begin`], on state the caller has
+/// locked.
+fn begin_in(state: &mut State, request_id: i32) -> Option<i32> {
+    match state.in_flight.take() {
+        Some(running) if running.request_id == request_id => {
+            state.in_flight = Some(running);
+            Some(request_id)
+        }
+        displaced => {
+            if let Some(timer) = displaced.as_ref().and_then(|f| f.timer.as_ref()) {
+                timer.abort();
+            }
+            state.installing = false;
+            state.in_flight = Some(InFlight {
+                request_id,
+                timer: None,
+            });
+            displaced.map(|f| f.request_id)
+        }
+    }
+}
+
 /// The single secure firmware rollout in flight, the latest status reported and
 /// the revocation list of firmware signing certificates.
 #[derive(Debug, Default)]
@@ -221,23 +243,20 @@ impl V16jSignedFirmwareStore {
     /// request is a retry of the rollout already running, which is left alone;
     /// a different displaced rollout has its timer cancelled.
     pub async fn begin(&self, request_id: i32) -> Option<i32> {
+        begin_in(&mut *self.state.write().await, request_id)
+    }
+
+    /// [`begin`](Self::begin), decided under the same lock as the check that
+    /// the rollout in flight has not begun installing: `Err` with the running
+    /// `requestId`, and nothing changed, when another rollout is installing
+    /// (it can no longer be cancelled).
+    pub async fn begin_unless_installing(&self, request_id: i32) -> Result<Option<i32>, i32> {
         let mut state = self.state.write().await;
-        match state.in_flight.take() {
-            Some(running) if running.request_id == request_id => {
-                state.in_flight = Some(running);
-                Some(request_id)
+        match state.in_flight.as_ref() {
+            Some(running) if state.installing && running.request_id != request_id => {
+                Err(running.request_id)
             }
-            displaced => {
-                if let Some(timer) = displaced.as_ref().and_then(|f| f.timer.as_ref()) {
-                    timer.abort();
-                }
-                state.installing = false;
-                state.in_flight = Some(InFlight {
-                    request_id,
-                    timer: None,
-                });
-                displaced.map(|f| f.request_id)
-            }
+            _ => Ok(begin_in(&mut state, request_id)),
         }
     }
 
@@ -457,6 +476,17 @@ mod tests {
         assert_eq!(store.begin(1).await, Some(1), "a retry displaces itself");
         assert!(store.mark_installing(1).await);
         assert!(store.is_installing().await);
+        assert_eq!(
+            store.begin_unless_installing(2).await,
+            Err(1),
+            "an installing rollout cannot be displaced"
+        );
+        assert_eq!(store.in_flight().await, Some(1), "nothing changed");
+        assert_eq!(
+            store.begin_unless_installing(1).await,
+            Ok(Some(1)),
+            "a retry of the installing rollout is still a retry"
+        );
         assert_eq!(store.begin(2).await, Some(1));
         assert!(
             !store.is_installing().await,

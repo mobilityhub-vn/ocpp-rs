@@ -513,7 +513,9 @@ pub(crate) fn transaction_event_ended_with(
             ReadingContextEnumType::TransactionEnd,
             timestamp,
         )),
-        id_token: Some(id_token_of(id_tag)),
+        // A transaction nobody authorized (opened and ended by the vehicle
+        // alone) has no token to report.
+        id_token: (!id_tag.is_empty()).then(|| id_token_of(id_tag)),
         custom_data: None,
     }
 }

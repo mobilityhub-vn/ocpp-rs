@@ -10,7 +10,7 @@
 use chrono::{DateTime, Utc};
 use ocpp_messages::v201::{AuthorizeRequest, AuthorizeResponse};
 use ocpp_types::common::IdTagInfo;
-use ocpp_types::v201::{IdTokenInfoType, IdTokenType};
+use ocpp_types::v201::{IdTokenEnumType, IdTokenInfoType, IdTokenType};
 use ocpp_types::{OcppError, OcppResult, OcppVersion};
 use tracing::info;
 
@@ -81,6 +81,10 @@ impl ChargePoint {
         }
 
         let id = id_token.id_token.clone();
+        // The authorization cache is keyed by the bare tag `authorize` presents
+        // as an ISO 14443 card, so only that kind of token is cached: an eMAID
+        // or central token with the same text is a different identity.
+        let cacheable = id_token.kind == IdTokenEnumType::Iso14443;
         let response = self
             .call(AuthorizeRequest {
                 id_token,
@@ -96,7 +100,9 @@ impl ChargePoint {
             mapped = ?id_tag_info.status,
             "2.0.1 Authorize answered; cached as the 1.6J-shaped result"
         );
-        self.auth_cache.insert(&id, id_tag_info);
+        if cacheable {
+            self.auth_cache.insert(&id, id_tag_info);
+        }
         Ok(response)
     }
 }
