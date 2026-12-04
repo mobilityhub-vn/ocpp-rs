@@ -19,7 +19,7 @@
 //! | `SignedFirmwareStatusNotification` | CP → CSMS | [`ChargePoint::send_signed_firmware_status_notification`] |
 //!
 //! The handlers are registered **only on a 1.6J charge point**
-//! ([`register_handlers`]); the CP→CSMS methods return
+//! (`register_handlers`); the CP→CSMS methods return
 //! [`OcppError::NotSupported`] on a 2.0.1 one. OCPP 2.0.1 has its own, richer
 //! implementation of the same features (`v201_*` modules), which this module
 //! reuses where the two protocols agree: the placeholder CSR and the
@@ -32,7 +32,7 @@
 //! receive loop that has to deliver the CALLRESULT. Every handler therefore
 //! decides, mutates state and answers; anything that must be *sent* afterwards
 //! (the `LogStatusNotification` stream, the triggered message, a security event)
-//! is queued as a [`SecurityCommand`] on the same command channel the other
+//! is queued as a `SecurityCommand` on the same command channel the other
 //! side effects use, and sent by the command-consumer task spawned in
 //! [`ChargePoint::connect`] once the CALLRESULT is out.
 //!

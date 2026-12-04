@@ -30,7 +30,7 @@ use tokio::sync::RwLock;
 const SUPPORTED_SCHEMES: [&str; 5] = ["ftp", "ftps", "http", "https", "sftp"];
 
 /// Whether `url` names a location the simulator can talk to: a non-empty
-/// `scheme://rest` URL with one of [`SUPPORTED_SCHEMES`]. The simulator never
+/// `scheme://rest` URL with one of `ftp`, `ftps`, `http`, `https` or `sftp`. The simulator never
 /// opens the URL — it only refuses ones no real station could use. Untrusted
 /// input: only inspected, never parsed into anything that can panic.
 #[must_use]
