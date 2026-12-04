@@ -192,7 +192,8 @@ What it does not do is listed next.
 
 - **No TLS termination and no HTTP Basic Auth in the server.** `OcppServer` accepts plain `ws://`. OCPP
   security profiles 1 to 3 must be handled by a reverse proxy in front of it. The client side is built
-  with tokio-tungstenite's `native-tls` feature, so `wss://` URLs are accepted, but no test in this
+  with tokio-tungstenite's `rustls-tls-native-roots` feature (rustls, the system's root certificates, no
+  OpenSSL), so `wss://` URLs are accepted, but no test in this
   repository connects over TLS.
 - **No persistence, metrics endpoint or HTTP API.** The host consumes `TransportEvent`s and stores or
   observes them itself. Logging goes through `tracing`; install a subscriber in your application.
