@@ -25,6 +25,17 @@ bumps them all.
    only for a new major or minor version.
 4. **Open the release pull request** against `main`, titled `chore(release): X.Y.Z`. Opening it in draft until
    it is finished is fine.
+   The repository is public and a crates.io upload cannot be taken back, so before asking for the merge,
+   check what the release adds for secrets and private information:
+
+   ```sh
+   gitleaks git --log-opts="--all" .                 # secrets in every commit on every branch
+   cargo package --list -p mobilityhub-ocpp-types    # and the other three: the files crates.io receives
+   ```
+
+   Then search the tree and the new commits, including their messages and the pull request text, for
+   personal names and e-mail addresses, local paths (`/Users/`, `/home/`), and names of projects outside
+   this repository. Commits use the author's GitHub noreply address, not a personal one.
 5. **Wait for CI to be green.** All jobs in `.github/workflows/ci.yml` must pass (nightly may fail without
    failing the run). Do not merge before CI has run.
 6. **Merge with a squash.** The repository allows only squash merges. Note the SHA of the resulting commit on
