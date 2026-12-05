@@ -27,7 +27,7 @@ enums of OCPP 1.6J and OCPP 2.0.1. It has no networking and no schema validation
 ## Use
 
 ```toml
-mobilityhub-ocpp-types = { git = "https://github.com/mobilityhub-vn/ocpp-rs", tag = "v1.0.0" }
+mobilityhub-ocpp-types = "1.0"
 ```
 
 ```rust,ignore
@@ -46,7 +46,7 @@ Request and response payload structs (`BootNotificationRequest` and so on) are i
 ## Notes
 
 - 1.6J and 2.0.1 are both always compiled; the crate has no Cargo features.
-- The mobility-hub monorepo keeps a copy of `src/{lib,common,error,message,v16j}.rs`. A change to these
+- A downstream project keeps a copy of `src/{lib,common,error,message,v16j}.rs`. A change to these
   files belongs in the CHANGELOG; see [RELEASING.md](../../RELEASING.md).
 
 Back to the [ocpp-rs README](../../README.md). MIT licensed.

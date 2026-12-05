@@ -3370,7 +3370,7 @@ async fn v201_data_transfer_routes_through_the_shared_registry_over_the_wire() {
     // The handler sees the request's `data` as the JSON *text* of the 2.0.1
     // `Value`, so echoing it verbatim round-trips the structured payload.
     cp.register_data_transfer_handler(
-        "com.evlinked",
+        "com.example",
         Some("Echo".to_string()),
         |req: &V16jDataTransferRequest| V16jDataTransferResponse {
             status: V16jDataTransferStatus::Accepted,
@@ -3387,7 +3387,7 @@ async fn v201_data_transfer_routes_through_the_shared_registry_over_the_wire() {
         .call::<V201DataTransferRequest>(
             "CP201_DATATRANSFER",
             V201DataTransferRequest {
-                vendor_id: "com.evlinked".to_string(),
+                vendor_id: "com.example".to_string(),
                 message_id: Some("Echo".to_string()),
                 data: Some(payload.clone()),
                 custom_data: None,
@@ -3430,7 +3430,7 @@ async fn v201_data_transfer_routes_through_the_shared_registry_over_the_wire() {
         .call::<V201DataTransferRequest>(
             "CP201_DATATRANSFER",
             V201DataTransferRequest {
-                vendor_id: "com.evlinked".to_string(),
+                vendor_id: "com.example".to_string(),
                 message_id: Some("Nope".to_string()),
                 data: None,
                 custom_data: None,

@@ -14,9 +14,9 @@
 //! outstanding `call()` to its timeout.
 //!
 //! What the primitive tests can't reach is the **wiring**: that
-//! [`client.rs`](https://github.com/evlinked/ocpp-rs/blob/main/crates/ocpp-transport/src/client.rs)'s
+//! [`client.rs`](https://github.com/mobilityhub-vn/ocpp-rs/blob/main/crates/ocpp-transport/src/client.rs)'s
 //! recv-loop `Err(_)` arm and
-//! [`server.rs`](https://github.com/evlinked/ocpp-rs/blob/main/crates/ocpp-transport/src/server.rs)'s
+//! [`server.rs`](https://github.com/mobilityhub-vn/ocpp-rs/blob/main/crates/ocpp-transport/src/server.rs)'s
 //! `classify_frame`-returns-`None` arm actually *call* `recover_inbound_call_error`.
 //! A regression that deleted either call site would slip past every existing
 //! test — the helper would still pass its own unit tests while the live loops

@@ -7,7 +7,6 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-publish.workspace = true
 readme = "README.md"
 description = "Core types and data structures for OCPP protocol implementation"
 keywords.workspace = true

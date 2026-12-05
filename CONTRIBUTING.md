@@ -52,6 +52,7 @@ against them. A pull request must be green before it is merged.
 | Documentation | `cargo doc --workspace --all-features --no-deps --document-private-items` with `RUSTDOCFLAGS="--deny warnings"`, on the pinned toolchain 1.99.0 (#593) | `RUSTDOCFLAGS="--deny warnings" cargo +1.99.0 doc --workspace --all-features --no-deps --document-private-items` |
 | MSRV | `cargo check --workspace --all-targets --all-features` on 1.88.0 | `cargo +1.88.0 check --workspace --all-targets --all-features` |
 | Conformance | `cargo test --package ocpp-conformance --all-features` | `cargo test -p ocpp-conformance` |
+| Package (crates.io dry run) | `cargo publish --dry-run` of the four `mobilityhub-ocpp-*` crates, on the pinned toolchain 1.99.0 | `cargo +1.99.0 publish --dry-run -p mobilityhub-ocpp-types -p mobilityhub-ocpp-messages -p mobilityhub-ocpp-transport -p mobilityhub-ocpp-cp` |
 
 Test, coverage, documentation, MSRV and conformance wait for Lint, so a formatting or clippy failure shows
 up first.
@@ -88,7 +89,7 @@ private item fails the build. Doc examples that cannot run (they need a socket o
 - Add or update tests with the change. A behavior change needs a test that fails without it.
 - Add a line to the `[Unreleased]` section of [CHANGELOG.md](CHANGELOG.md) for a change a user can see.
   If you touch `crates/ocpp-types/src/{lib,common,error,message,v16j}.rs` or
-  `crates/ocpp-messages/src/{v16j,validation}.rs`, say so in the entry: the mobility-hub monorepo keeps a
+  `crates/ocpp-messages/src/{v16j,validation}.rs`, say so in the entry: a downstream project keeps a
   copy of those files.
 
 ## Commit and title style

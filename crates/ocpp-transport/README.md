@@ -47,7 +47,7 @@ and ready-made CSMS builders. It builds on [`ocpp-types`](../ocpp-types) and
 ## Use
 
 ```toml
-mobilityhub-ocpp-transport = { git = "https://github.com/mobilityhub-vn/ocpp-rs", tag = "v1.0.0" }
+mobilityhub-ocpp-transport = "1.0"
 ```
 
 ```rust,ignore

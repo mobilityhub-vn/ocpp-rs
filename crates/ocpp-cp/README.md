@@ -60,7 +60,7 @@ CSMS in development and CI. It is not meant to run on real charging hardware.
 ## Use
 
 ```toml
-mobilityhub-ocpp-cp = { git = "https://github.com/mobilityhub-vn/ocpp-rs", tag = "v1.0.0" }
+mobilityhub-ocpp-cp = "1.0"
 ```
 
 ```rust,ignore

@@ -1,6 +1,6 @@
 //! Deriving an OCPI-shaped Location / EVSE inventory end-to-end (Issue #347).
 //!
-//! The charge-hub embeddable-CSMS surface (#66) asks a host to derive OCPI
+//! The embeddable-CSMS surface (#66) asks a host to derive OCPI
 //! **Locations** from OCPP telemetry. The enabling events landed already —
 //! [`TransportEvent::BootNotification`] (#345, self-reported identity) and
 //! [`TransportEvent::StatusNotification`] (#47, per-connector availability) — and
