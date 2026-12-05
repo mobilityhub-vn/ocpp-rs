@@ -3,8 +3,8 @@
 //! Demonstrates the embeddable-CSMS event surface (issue #66): a host embeds the
 //! Central System as a library and observes the transaction lifecycle as typed
 //! [`TransportEvent`]s, from which it synthesizes billing-shaped records —
-//! exactly what the charge-hub pure-CPO adapter does to turn OCPP telemetry into
-//! OCPI CDRs.
+//! what a CPO adapter that embeds the CSMS does to turn OCPP telemetry into OCPI
+//! CDRs.
 //!
 //! In a live deployment the events arrive on the channel returned by
 //! `OcppServer::new(config, handler)`:

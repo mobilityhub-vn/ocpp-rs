@@ -7,7 +7,8 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-publish.workspace = true
+# Test suite of this repository, never published to crates.io.
+publish = false
 readme = "README.md"
 description = "Conformance test suite for ocpp-rs, ported from the mobilityhouse/ocpp reference tests (test-only)"
 keywords.workspace = true
@@ -17,8 +18,8 @@ categories.workspace = true
 workspace = true
 
 [dependencies]
-mobilityhub-ocpp-types = { path = "../ocpp-types", version = "1.0.0" }
-mobilityhub-ocpp-messages = { path = "../ocpp-messages", version = "1.0.0" }
+mobilityhub-ocpp-types = { path = "../ocpp-types", version = "1.0.1" }
+mobilityhub-ocpp-messages = { path = "../ocpp-messages", version = "1.0.1" }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

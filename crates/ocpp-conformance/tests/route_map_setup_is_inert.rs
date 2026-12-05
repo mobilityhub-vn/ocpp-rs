@@ -45,7 +45,7 @@
 //! `route_map_independence.rs` pins per-instance isolation, but neither asserts
 //! that *registration itself* is side-effect-free.
 //!
-//! Part of **M8 — Conformance** ([Issue #415](https://github.com/EVLinked/ocpp-rs/issues/415)).
+//! Part of **M8 — Conformance** ([Issue #415](https://github.com/mobilityhub-vn/ocpp-rs/issues/415)).
 //! Test-only; no production code.
 
 use std::sync::{

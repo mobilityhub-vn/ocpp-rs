@@ -194,6 +194,34 @@ jobs:
     - name: Check MSRV
       run: cargo check --workspace --all-targets --all-features
 
+  # Packages and verifies the four crates.io packages exactly as `cargo publish`
+  # would, without uploading (no token needed). Cargo builds the unpublished
+  # sibling crates into a local registry, so the dry run works before any of
+  # them is on crates.io. Catches a file outside a crate directory, a path
+  # dependency without a matching `version`, and the like (RELEASING.md).
+  package:
+    name: Package (crates.io dry run)
+    needs: lint
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    # Same pin as `lint` and `docs`: publishing from a maintainer's machine
+    # uses a current cargo, not the MSRV one.
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@1.99.0
+
+    - name: Cache dependencies
+      uses: Swatinem/rust-cache@v2
+
+    - name: cargo publish --dry-run
+      run: >-
+        cargo publish --dry-run
+        -p mobilityhub-ocpp-types -p mobilityhub-ocpp-messages
+        -p mobilityhub-ocpp-transport -p mobilityhub-ocpp-cp
+
   # Builds the demo CSMS image so the Dockerfile cannot rot unnoticed.
   docker:
     name: Docker image (demo CSMS)

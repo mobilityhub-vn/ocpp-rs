@@ -531,7 +531,7 @@ impl V201DeviceModel {
             "Energy.Active.Import.Register",
         );
         // SecurityCtrlr — identity.
-        model.set_station_variable("SecurityCtrlr", "OrganizationName", Actual, "EVLinked");
+        model.set_station_variable("SecurityCtrlr", "OrganizationName", Actual, "ocpp-rs");
         // A read-only capability constant: the maximum certificate-chain size the
         // station accepts is a fixed property, not something the CSMS configures.
         // Writing it is `Rejected` (a real read-only variable, per the 2.0.1

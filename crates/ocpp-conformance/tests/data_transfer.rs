@@ -29,7 +29,7 @@ use ocpp_transport::server::OcppServer;
 use ocpp_transport::{DispatchHandler, TransportConfig};
 use ocpp_types::v16j::DataTransferStatus;
 
-const VENDOR: &str = "com.evlinked.test";
+const VENDOR: &str = "com.example.test";
 
 /// Minimal CSMS dispatcher — just enough to accept the CP's boot handshake and
 /// heartbeats. `DataTransfer` flows CSMS→CP, so the CSMS needs no handler for it.

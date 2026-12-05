@@ -9,7 +9,7 @@
 //! (`serde_json::from_str::<RawMessage>` → [`RawMessage::into_message`]). There is
 //! a *second*, narrower boundary the live recv loops fall back to when that strict
 //! decode rejects a frame:
-//! [`recover_inbound_call_error`](https://github.com/EVLinked/ocpp-rs/blob/main/crates/ocpp-types/src/message.rs)
+//! [`recover_inbound_call_error`](https://github.com/mobilityhub-vn/ocpp-rs/blob/main/crates/ocpp-types/src/message.rs)
 //! (Issue #381 / PR #382).
 //!
 //! When a peer puts an **out-of-spec CALLERROR `error_code`** on the wire — a

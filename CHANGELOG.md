@@ -18,6 +18,28 @@ one version number. Numbers like `#259` are GitHub issue or pull request numbers
   point that trusted a CSMS certificate only through OpenSSL's own configuration has to install it in the
   system store.
 
+## [1.0.1] - 2026-12-05
+
+The first release on crates.io. The code is the same as 1.0.0.
+
+### Added
+
+- The four library and simulator crates are published on crates.io as `mobilityhub-ocpp-types`,
+  `mobilityhub-ocpp-messages`, `mobilityhub-ocpp-transport` and `mobilityhub-ocpp-cp`. `ocpp-conformance`
+  stays unpublished. Code still imports them as `ocpp_types`, `ocpp_messages`, `ocpp_transport` and
+  `ocpp_cp`.
+- Each published crate carries the MIT `LICENSE` file.
+- CI job "Package (crates.io dry run)": `cargo publish --dry-run` of the four crates on every pull request,
+  so a change that breaks packaging fails before a release.
+
+### Changed
+
+- The install snippets in the READMEs use crates.io versions (`mobilityhub-ocpp-transport = "1.0"`). A git
+  dependency on a tag still works; 1.0.0 exists only as the git tag `v1.0.0`.
+- The 2.0.1 simulator's default `SecurityCtrlr.OrganizationName` is `ocpp-rs` (it named another product).
+  Test fixtures use `com.example` vendor ids, links point at `mobilityhub-vn/ocpp-rs`, and comments and
+  READMEs no longer name projects outside this repository.
+
 ## [1.0.0] - 2026-12-05
 
 The first stable release. OCPP 1.6J and OCPP 2.0.1 are both supported. This version is distributed as a
@@ -457,8 +479,8 @@ The full list, with reasons, is in the [README](README.md#known-limitations). In
 
 ### Notes for downstream copies
 
-The mobility-hub monorepo vendors `ocpp-types` and parts of `ocpp-messages` through its
-`scripts/sync-ocpp-rs.sh`. The files it copies are `crates/ocpp-types/src/{lib,common,error,message,v16j}.rs`
+A downstream project vendors `ocpp-types` and parts of `ocpp-messages` with a sync script. The files it
+copies are `crates/ocpp-types/src/{lib,common,error,message,v16j}.rs`
 and `crates/ocpp-messages/src/{v16j,validation}.rs`; the package rename to `mobilityhub-ocpp-*` moves none
 of them. Changes in those files that a copy will see when it
 syncs to 1.0.0, from the history of those paths:
@@ -477,10 +499,11 @@ syncs to 1.0.0, from the history of those paths:
   `OcppVersion`, `MessageType`, `Message`, `RawMessage`, `CallErrorCode`, `OcppError` and
   `SchemaKeyword`; in `v16j.rs`, `GetInstalledCertificateIdsResponse::certificate_hash_data` (was
   `certificate_hash_data_chain`), `Option<i32>` request ids on the two status notifications and a required
-  `FirmwareType::signature`. None of these names is used in the monorepo outside the copied files.
+  `FirmwareType::signature`. None of these names is used in that copy outside the copied files.
 
 To list every commit that touched the copied paths since the last sync, run
 `git log --oneline <last-synced-commit>..v1.0.0 -- crates/ocpp-types/src crates/ocpp-messages/src/v16j.rs crates/ocpp-messages/src/validation.rs`.
 
-[Unreleased]: https://github.com/mobilityhub-vn/ocpp-rs/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/mobilityhub-vn/ocpp-rs/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/mobilityhub-vn/ocpp-rs/releases/tag/v1.0.1
 [1.0.0]: https://github.com/mobilityhub-vn/ocpp-rs/releases/tag/v1.0.0
