@@ -27,7 +27,7 @@ enums of OCPP 1.6J and OCPP 2.0.1. It has no networking and no schema validation
 ## Use
 
 ```toml
-mobilityhub-ocpp-types = "1.0"
+mobilityhub-ocpp-types = "1.1"
 ```
 
 ```rust,ignore

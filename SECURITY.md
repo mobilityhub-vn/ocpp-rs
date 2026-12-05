@@ -4,10 +4,10 @@
 
 | Version | Supported |
 | --- | --- |
-| 1.0.x | Yes |
-| Earlier than 1.0.0 | No |
+| 1.1.x | Yes |
+| Earlier than 1.1.0 | No |
 
-Fixes are made on the latest 1.0.x release. A fix is released as a new patch version, tagged and published
+Fixes are made on the latest 1.1.x release. A fix is released as a new patch version, tagged and published
 as a GitHub Release (see [RELEASING.md](RELEASING.md)).
 
 ## Reporting a vulnerability

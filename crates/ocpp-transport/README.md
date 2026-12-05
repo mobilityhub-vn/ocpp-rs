@@ -40,14 +40,16 @@ and ready-made CSMS builders. It builds on [`ocpp-types`](../ocpp-types) and
   (`BootNotificationV201`, `StatusNotificationV201`, `MeterValuesV201`, `TransactionEventV201`, each with
   the whole request). A typed event is sent only after the handler accepted the CALL.
 - **Client**: `WebSocketClient::new(url, config, handler)` connects and runs the send and receive tasks;
-  `PendingCallMap` correlates calls with responses. `ocpp-cp` is its main user.
+  `PendingCallMap` correlates calls with responses. `ocpp-cp` is its main user. A `wss://` URL uses rustls
+  with the system's root certificates ([what it accepts](../../CHANGELOG.md#110---2026-12-06)), and the
+  server has to select one of the offered subprotocols.
 - **`TransportConfig`**: `max_message_size`, `call_timeout`, `sub_protocols` (default both `ocpp1.6` and
   `ocpp2.0.1`), and others. `message_buffer_size` and `enable_compression` are reserved and have no effect.
 
 ## Use
 
 ```toml
-mobilityhub-ocpp-transport = "1.0"
+mobilityhub-ocpp-transport = "1.1"
 ```
 
 ```rust,ignore

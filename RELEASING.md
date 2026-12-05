@@ -21,7 +21,7 @@ bumps them all.
    downstream copies" changed, say so in the entry.
 3. **Check what else mentions the version.** `rust-version` (MSRV) is kept in the root `Cargo.toml`,
    `clippy.toml` and the `msrv` job of `.github/workflows/ci.yml`; change them together or not at all. The
-   README's git example names the tag (`tag = "vX.Y.Z"`); the crates.io snippets say `"1.0"` and change
+   README's git example names the tag (`tag = "vX.Y.Z"`); the crates.io snippets say `"1.1"` and change
    only for a new major or minor version.
 4. **Open the release pull request** against `main`, titled `chore(release): X.Y.Z`. Opening it in draft until
    it is finished is fine.

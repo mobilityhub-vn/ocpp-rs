@@ -31,7 +31,7 @@ on [`ocpp-types`](../ocpp-types).
 ## Use
 
 ```toml
-mobilityhub-ocpp-messages = "1.0"
+mobilityhub-ocpp-messages = "1.1"
 ```
 
 ```rust,ignore
