@@ -28,6 +28,10 @@ tokio-util = "0.7"
 tokio-stream = { workspace = true }
 tokio-tungstenite = { workspace = true }
 tungstenite = { workspace = true }
+# TLS for the client's `wss://` connections. The client passes the `ring`
+# provider to rustls itself, so it never depends on a process-wide default.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
 hyper = { version = "1.0", features = ["full"] }
 axum = { version = "0.7", features = ["ws", "macros"] }
 serde = { workspace = true }
@@ -48,3 +52,7 @@ url = "2.4"
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros"] }
 proptest = { workspace = true }
+# The `wss://` integration test: a local TLS server with certificates made at
+# run time. `ring` only, like the client.
+rcgen = "0.14"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

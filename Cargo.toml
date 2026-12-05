@@ -38,10 +38,11 @@ tokio = { version = "1.35", features = ["full"] }
 tokio-stream = "0.1"
 
 # WebSocket and HTTP
-# TLS for `wss://` is rustls with the operating system's root certificates (see CHANGELOG, Unreleased): no OpenSSL or other
-# system TLS library, so a charge point or a CSMS builds the same way everywhere and links no C TLS stack.
-tokio-tungstenite = { version = "0.20", features = ["rustls-tls-native-roots"] }
-tungstenite = "0.20"
+# TLS for `wss://` is rustls (the `ring` provider, see
+# crates/ocpp-transport/Cargo.toml) with the operating system's root
+# certificates: no OpenSSL or other system TLS library.
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
+tungstenite = "0.30"
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }

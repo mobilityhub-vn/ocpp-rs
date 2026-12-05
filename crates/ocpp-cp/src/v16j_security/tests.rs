@@ -207,7 +207,7 @@ async fn spawn_csms(overrides: &[(&str, Option<Value>)]) -> (std::net::SocketAdd
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         if let Ok((stream, _)) = listener.accept().await {
-            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut ws = crate::accept_station(stream).await;
             while let Some(Ok(frame)) = ws.next().await {
                 let tokio_tungstenite::tungstenite::Message::Text(text) = frame else {
                     continue;
@@ -224,7 +224,7 @@ async fn spawn_csms(overrides: &[(&str, Option<Value>)]) -> (std::net::SocketAdd
                     });
                     let json = serde_json::to_string(&result).unwrap();
                     let _ = ws
-                        .send(tokio_tungstenite::tungstenite::Message::Text(json))
+                        .send(tokio_tungstenite::tungstenite::Message::Text(json.into()))
                         .await;
                 }
             }

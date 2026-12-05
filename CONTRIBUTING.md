@@ -22,9 +22,8 @@ drivers are out of scope.
 
 ## Development setup
 
-You need a Rust toolchain at least 1.88 (the minimum supported Rust version, MSRV) and, on Linux, the
-OpenSSL development files because the WebSocket client is built with `native-tls`
-(`pkg-config` and `libssl-dev` on Debian and Ubuntu).
+You need a Rust toolchain at least 1.88 (the minimum supported Rust version, MSRV) and a C compiler,
+which the `ring` crate (the TLS cryptography) builds with. No system TLS library is needed.
 
 ```sh
 git clone https://github.com/mobilityhub-vn/ocpp-rs

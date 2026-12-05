@@ -112,7 +112,7 @@ type CpWs =
 /// CALLERROR) the CSMS replies with.
 async fn round_trip(ws: &mut CpWs, call: &Message) -> String {
     ws.send(WsMsg::Text(
-        serde_json::to_string(call).expect("serialise CALL"),
+        serde_json::to_string(call).expect("serialise CALL").into(),
     ))
     .await
     .expect("send CALL");
@@ -122,7 +122,7 @@ async fn round_trip(ws: &mut CpWs, call: &Message) -> String {
         .expect("stream ended before a response")
         .expect("WS error");
     match frame {
-        WsMsg::Text(t) => t,
+        WsMsg::Text(t) => t.to_string(),
         other => panic!("expected a text response frame, got {other:?}"),
     }
 }

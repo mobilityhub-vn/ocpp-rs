@@ -116,7 +116,7 @@ async fn round_trip(addr: SocketAddr, cp_id: &str, call: &Message) -> String {
         .await
         .expect("ocpp2.0.1 handshake");
     ws.send(WsMsg::Text(
-        serde_json::to_string(call).expect("serialise CALL"),
+        serde_json::to_string(call).expect("serialise CALL").into(),
     ))
     .await
     .expect("send CALL");
@@ -126,7 +126,7 @@ async fn round_trip(addr: SocketAddr, cp_id: &str, call: &Message) -> String {
         .expect("stream ended before a response")
         .expect("WS error");
     match frame {
-        WsMsg::Text(t) => t,
+        WsMsg::Text(t) => t.to_string(),
         other => panic!("expected a text response frame, got {other:?}"),
     }
 }
