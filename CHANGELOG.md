@@ -10,6 +10,14 @@ one version number. Numbers like `#259` are GitHub issue or pull request numbers
 
 ## [Unreleased]
 
+### Changed
+
+- `wss://` connections use **rustls** with the operating system's root certificates instead of native-tls
+  (OpenSSL on Linux). No public API changes. A build no longer links a system TLS library, and a
+  consumer whose dependency policy bans OpenSSL or native-tls can now use the transport crates. A charge
+  point that trusted a CSMS certificate only through OpenSSL's own configuration has to install it in the
+  system store.
+
 ## [1.0.0] - 2026-12-05
 
 The first stable release. OCPP 1.6J and OCPP 2.0.1 are both supported. This version is distributed as a
