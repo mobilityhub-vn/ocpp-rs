@@ -14,9 +14,9 @@ one version number. Numbers like `#259` are GitHub issue or pull request numbers
 
 - `wss://` connections use **rustls** with the operating system's root certificates instead of native-tls
   (OpenSSL on Linux). No public API changes. A build no longer links a system TLS library, and a
-  dependency policy that bans OpenSSL or native-tls (as Mobility Hub's powerlink does) now accepts the
-  transport crates. A charge point that trusted a CSMS certificate only through OpenSSL's own
-  configuration has to install it in the system store.
+  consumer whose dependency policy bans OpenSSL or native-tls can now use the transport crates. A charge
+  point that trusted a CSMS certificate only through OpenSSL's own configuration has to install it in the
+  system store.
 
 ## [1.0.0] - 2026-12-05
 
