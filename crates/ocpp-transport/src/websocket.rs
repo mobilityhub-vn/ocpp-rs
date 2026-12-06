@@ -6,7 +6,10 @@ use crate::{
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::time::timeout;
-use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
+use tokio_tungstenite::{
+    tungstenite::{protocol::WebSocketConfig, Message},
+    WebSocketStream,
+};
 use tracing::{debug, info, warn};
 
 /// WebSocket connection wrapper
@@ -51,7 +54,7 @@ where
         // Send with timeout
         timeout(
             self.config.connection_timeout,
-            self.stream.send(Message::Text(message)),
+            self.stream.send(Message::Text(message.into())),
         )
         .await
         .map_err(|_| TransportError::Timeout {
@@ -83,7 +86,7 @@ where
                         });
                     }
 
-                    Ok(Some(text))
+                    Ok(Some(text.as_str().to_owned()))
                 }
                 Message::Binary(data) => {
                     warn!("Received unexpected binary message: {} bytes", data.len());
@@ -125,7 +128,7 @@ where
     pub async fn send_ping(&mut self, data: Vec<u8>) -> TransportResult<()> {
         debug!("Sending ping frame");
         self.stream
-            .send(Message::Ping(data))
+            .send(Message::Ping(data.into()))
             .await
             .map_err(TransportError::from)?;
         Ok(())
@@ -161,11 +164,136 @@ where
     }
 }
 
+/// The WebSocket limits both roles derive from [`TransportConfig`].
+fn websocket_config(config: &TransportConfig) -> WebSocketConfig {
+    WebSocketConfig::default()
+        .write_buffer_size(config.max_message_size)
+        .max_write_buffer_size(config.max_message_size * 2)
+        .max_message_size(Some(config.max_message_size))
+        .max_frame_size(Some(config.max_message_size))
+        .accept_unmasked_frames(false)
+}
+
 /// WebSocket client utilities
+///
+/// The TLS backend of `wss://` is chosen when the crate is built: `native-tls`
+/// (the default feature), else `rustls`, else none. With both features on it is
+/// `native-tls`.
 pub mod client {
     use super::*;
-    use tokio_tungstenite::connect_async_with_config;
+    use tokio::net::TcpStream;
+    use tokio_tungstenite::{
+        tungstenite::{handshake::client::Response, http::Request},
+        MaybeTlsStream,
+    };
     use url::Url;
+
+    /// The backend this build uses for `wss://`, for the log.
+    const TLS_BACKEND: &str = if cfg!(feature = "native-tls") {
+        "native-tls"
+    } else if cfg!(feature = "rustls") {
+        "rustls"
+    } else {
+        "none"
+    };
+
+    /// An open client socket and the server's answer to the handshake.
+    type Opened = (WebSocketStream<MaybeTlsStream<TcpStream>>, Response);
+
+    /// Opens the socket. tokio-tungstenite's own connector is `native-tls`
+    /// whenever that is compiled in: the platform's TLS library and trust store.
+    #[cfg(feature = "native-tls")]
+    async fn open(
+        request: Request<()>,
+        config: WebSocketConfig,
+        _secure: bool,
+    ) -> TransportResult<Opened> {
+        tokio_tungstenite::connect_async_with_config(request, Some(config), false)
+            .await
+            .map_err(TransportError::from)
+    }
+
+    /// Opens the socket with rustls. Only `wss://` (`secure`) needs a TLS
+    /// configuration, so a `ws://` connect never reads the system's certificates.
+    #[cfg(all(feature = "rustls", not(feature = "native-tls")))]
+    async fn open(
+        request: Request<()>,
+        config: WebSocketConfig,
+        secure: bool,
+    ) -> TransportResult<Opened> {
+        let connector = if secure {
+            Some(tokio_tungstenite::Connector::Rustls(rustls_config()?))
+        } else {
+            None
+        };
+        tokio_tungstenite::connect_async_tls_with_config(request, Some(config), false, connector)
+            .await
+            .map_err(TransportError::from)
+    }
+
+    /// Opens a plain socket: this build cannot do `wss://`.
+    #[cfg(not(any(feature = "native-tls", feature = "rustls")))]
+    async fn open(
+        request: Request<()>,
+        config: WebSocketConfig,
+        secure: bool,
+    ) -> TransportResult<Opened> {
+        if secure {
+            return Err(TransportError::TlsError {
+                message: "this build has no TLS backend: enable the `native-tls` or the \
+                          `rustls` feature of mobilityhub-ocpp-transport"
+                    .to_string(),
+            });
+        }
+        tokio_tungstenite::connect_async_with_config(request, Some(config), false)
+            .await
+            .map_err(TransportError::from)
+    }
+
+    /// The rustls configuration for a `wss://` connection: TLS 1.2 and 1.3, the
+    /// operating system's root certificates (or those named by `SSL_CERT_FILE`
+    /// / `SSL_CERT_DIR`), no client certificate.
+    ///
+    /// The `ring` provider is passed explicitly. Left to itself, rustls's
+    /// `ClientConfig::builder()` reads a process-wide provider and panics when
+    /// none is installed and the build's features do not name exactly one.
+    #[cfg(all(feature = "rustls", not(feature = "native-tls")))]
+    fn rustls_config() -> TransportResult<std::sync::Arc<rustls::ClientConfig>> {
+        use rustls::{crypto::ring, ClientConfig, RootCertStore};
+        use std::sync::Arc;
+
+        let loaded = rustls_native_certs::load_native_certs();
+        if !loaded.errors.is_empty() {
+            warn!(
+                "Errors while loading root certificates: {:?}",
+                loaded.errors
+            );
+        }
+        let mut roots = RootCertStore::empty();
+        let (added, _ignored) = roots.add_parsable_certificates(loaded.certs);
+        if added == 0 {
+            return Err(TransportError::TlsError {
+                message: format!(
+                    "No usable root certificate found (errors: {:?})",
+                    loaded.errors
+                ),
+            });
+        }
+
+        // rustls 0.23.48 deprecates this provider for lacking post-quantum key
+        // exchange. It stays the choice here because it builds with a C compiler
+        // alone on the targets a charge point runs on.
+        #[allow(deprecated)]
+        let provider = Arc::new(ring::default_provider());
+        let tls = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| TransportError::TlsError {
+                message: e.to_string(),
+            })?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Ok(Arc::new(tls))
+    }
 
     /// Connect to WebSocket server
     pub async fn connect(
@@ -208,24 +336,19 @@ pub mod client {
         }
 
         // Create WebSocket configuration
-        let ws_config = tungstenite::protocol::WebSocketConfig {
-            write_buffer_size: config.max_message_size,
-            max_write_buffer_size: config.max_message_size * 2,
-            max_message_size: Some(config.max_message_size),
-            max_frame_size: Some(config.max_message_size),
-            accept_unmasked_frames: false,
-            ..Default::default()
-        };
+        let ws_config = websocket_config(config);
 
-        let (ws_stream, response) = timeout(
-            config.connection_timeout,
-            connect_async_with_config(request, Some(ws_config), false),
-        )
-        .await
-        .map_err(|_| TransportError::Timeout {
-            timeout_secs: config.connection_timeout.as_secs(),
-        })?
-        .map_err(TransportError::from)?;
+        let secure = url.scheme() == "wss";
+        if secure {
+            info!("TLS backend for wss://: {TLS_BACKEND}");
+        }
+
+        let (ws_stream, response) =
+            timeout(config.connection_timeout, open(request, ws_config, secure))
+                .await
+                .map_err(|_| TransportError::Timeout {
+                    timeout_secs: config.connection_timeout.as_secs(),
+                })??;
 
         info!("WebSocket connection established");
         debug!("Server response: {:?}", response);
@@ -253,9 +376,14 @@ pub mod client {
 /// WebSocket server utilities
 pub mod server {
     use super::*;
-    use tokio_tungstenite::accept_async_with_config;
+    use tokio_tungstenite::accept_hdr_async_with_config;
+    use tungstenite::handshake::server::{Request, Response};
 
     /// Accept WebSocket connection from client
+    ///
+    /// The answer selects the first of [`TransportConfig::sub_protocols`] that
+    /// the client offered, which this library's client requires. A client that
+    /// offered none of them is still accepted, with no subprotocol selected.
     pub async fn accept_connection<S>(
         stream: S,
         config: &TransportConfig,
@@ -266,18 +394,37 @@ pub mod server {
         info!("Accepting WebSocket connection");
 
         // Create WebSocket configuration
-        let ws_config = tungstenite::protocol::WebSocketConfig {
-            write_buffer_size: config.max_message_size,
-            max_write_buffer_size: config.max_message_size * 2,
-            max_message_size: Some(config.max_message_size),
-            max_frame_size: Some(config.max_message_size),
-            accept_unmasked_frames: false,
-            ..Default::default()
+        let ws_config = websocket_config(config);
+
+        let mut selected = None;
+        #[allow(clippy::result_large_err)] // the callback's type is tungstenite's
+        let select = |request: &Request, mut response: Response| {
+            // A client may send the header more than once (RFC 6455, 11.3.4).
+            let offered: Vec<&str> = request
+                .headers()
+                .get_all("sec-websocket-protocol")
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .flat_map(|value| value.split(','))
+                .map(str::trim)
+                .collect();
+            // Server preference order, as in `OcppServer`.
+            let agreed = config
+                .sub_protocols
+                .iter()
+                .find(|accepted| offered.contains(&accepted.as_str()));
+            if let Some((protocol, value)) = agreed.and_then(|p| Some((p, p.parse().ok()?))) {
+                response
+                    .headers_mut()
+                    .insert("sec-websocket-protocol", value);
+                selected = Some(protocol.clone());
+            }
+            Ok(response)
         };
 
         let ws_stream = timeout(
             config.connection_timeout,
-            accept_async_with_config(stream, Some(ws_config)),
+            accept_hdr_async_with_config(stream, select, Some(ws_config)),
         )
         .await
         .map_err(|_| TransportError::Timeout {
@@ -288,10 +435,11 @@ pub mod server {
         info!("WebSocket connection accepted");
 
         // Create connection info (server side doesn't know remote address yet)
-        let connection_info = ConnectionInfo::new(
+        let mut connection_info = ConnectionInfo::new(
             "unknown".to_string(),
             "0.0.0.0:8080".to_string(), // Default server address
         );
+        connection_info.sub_protocol = selected;
 
         Ok(WebSocketConnection::new(
             ws_stream,

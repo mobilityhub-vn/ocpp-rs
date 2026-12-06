@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.1"
+version = "1.1.0"
 edition = "2021"
 rust-version = "1.88"
 authors = ["ocpp-rs contributors"]
@@ -38,8 +38,10 @@ tokio = { version = "1.35", features = ["full"] }
 tokio-stream = "0.1"
 
 # WebSocket and HTTP
-tokio-tungstenite = { version = "0.20", features = ["native-tls"] }
-tungstenite = "0.20"
+# No TLS here: the backend for `wss://` is a feature of ocpp-transport
+# (`native-tls`, the default, or `rustls`).
+tokio-tungstenite = "0.30"
+tungstenite = "0.30"
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }

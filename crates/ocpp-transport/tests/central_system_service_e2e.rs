@@ -76,7 +76,7 @@ async fn connect_cp(server: &OcppServer, addr: SocketAddr, cp_id: &str, subproto
 /// Send `call` over `ws`.
 async fn send_call(ws: &mut CpWs, call: &Message) {
     ws.send(WsMsg::Text(
-        serde_json::to_string(call).expect("serialise CALL"),
+        serde_json::to_string(call).expect("serialise CALL").into(),
     ))
     .await
     .expect("send CALL");
@@ -157,10 +157,9 @@ async fn service_round_trips_inbound_boot_and_rejects_invalid_outbound_callresul
     let call_fut = server.call("CP_SVC", remote_start("TAG"));
     let responder_fut = async {
         let id = read_call_id(&mut cp).await;
-        cp.send(WsMsg::Text(call_result_frame(
-            &id,
-            json!({ "status": "Accepted", "extra": true }),
-        )))
+        cp.send(WsMsg::Text(
+            call_result_frame(&id, json!({ "status": "Accepted", "extra": true })).into(),
+        ))
         .await
         .unwrap();
     };

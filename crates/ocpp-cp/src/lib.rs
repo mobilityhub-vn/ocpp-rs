@@ -11494,6 +11494,28 @@ impl ChargePoint {
     }
 }
 
+/// Accepts a station on a mock CSMS, selecting the subprotocol it offered, as a
+/// Central System does: the client refuses an answer that selects none.
+#[cfg(test)]
+pub(crate) async fn accept_station(
+    stream: tokio::net::TcpStream,
+) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
+    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+    #[allow(clippy::result_large_err)] // the callback's type is tungstenite's
+    let select = |request: &Request, mut response: Response| {
+        if let Some(offered) = request.headers().get("sec-websocket-protocol") {
+            response
+                .headers_mut()
+                .insert("sec-websocket-protocol", offered.clone());
+        }
+        Ok(response)
+    };
+    tokio_tungstenite::accept_hdr_async(stream, select)
+        .await
+        .expect("station WebSocket handshake")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -22323,7 +22345,7 @@ mod tests {
 
         tokio::spawn(async move {
             if let Ok((stream, _)) = listener.accept().await {
-                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let mut ws = accept_station(stream).await;
                 while let Some(Ok(frame)) = ws.next().await {
                     if let tokio_tungstenite::tungstenite::Message::Text(text) = frame {
                         if let Ok(Message::Call(call)) = serde_json::from_str::<Message>(&text) {
@@ -22338,7 +22360,9 @@ mod tests {
                                 });
                                 let json = serde_json::to_string(&result).unwrap();
                                 let _ = ws
-                                    .send(tokio_tungstenite::tungstenite::Message::Text(json))
+                                    .send(tokio_tungstenite::tungstenite::Message::Text(
+                                        json.into(),
+                                    ))
                                     .await;
                             }
                         }
@@ -22369,7 +22393,7 @@ mod tests {
 
         tokio::spawn(async move {
             if let Ok((stream, _)) = listener.accept().await {
-                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let mut ws = accept_station(stream).await;
                 while let Some(Ok(frame)) = ws.next().await {
                     if let tokio_tungstenite::tungstenite::Message::Text(text) = frame {
                         if let Ok(Message::Call(call)) = serde_json::from_str::<Message>(&text) {
@@ -22386,7 +22410,9 @@ mod tests {
                                 });
                                 let json = serde_json::to_string(&result).unwrap();
                                 let _ = ws
-                                    .send(tokio_tungstenite::tungstenite::Message::Text(json))
+                                    .send(tokio_tungstenite::tungstenite::Message::Text(
+                                        json.into(),
+                                    ))
                                     .await;
                             }
                         }
@@ -23086,7 +23112,7 @@ mod tests {
 
         tokio::spawn(async move {
             if let Ok((stream, _)) = listener.accept().await {
-                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let mut ws = accept_station(stream).await;
                 let mut resp_iter = responses.into_iter();
                 while let Some(Ok(frame)) = ws.next().await {
                     if let tokio_tungstenite::tungstenite::Message::Text(text) = frame {
@@ -23109,7 +23135,7 @@ mod tests {
                                     payload,
                                 });
                                 let json = serde_json::to_string(&result).unwrap();
-                                ws.send(tokio_tungstenite::tungstenite::Message::Text(json))
+                                ws.send(tokio_tungstenite::tungstenite::Message::Text(json.into()))
                                     .await
                                     .unwrap();
                             }
@@ -23227,7 +23253,7 @@ mod tests {
 
         tokio::spawn(async move {
             if let Ok((stream, _)) = listener.accept().await {
-                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let mut ws = accept_station(stream).await;
                 while let Some(Ok(frame)) = ws.next().await {
                     if let tokio_tungstenite::tungstenite::Message::Text(text) = frame {
                         if let Ok(Message::Call(call)) = serde_json::from_str::<Message>(&text) {
@@ -23248,7 +23274,9 @@ mod tests {
                                 });
                                 let json = serde_json::to_string(&result).unwrap();
                                 let _ = ws
-                                    .send(tokio_tungstenite::tungstenite::Message::Text(json))
+                                    .send(tokio_tungstenite::tungstenite::Message::Text(
+                                        json.into(),
+                                    ))
                                     .await;
                             }
                         }

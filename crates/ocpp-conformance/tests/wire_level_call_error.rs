@@ -55,6 +55,7 @@ use ocpp_types::OcppError;
 use serde_json::{json, Value};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 /// Outer guard so a *removed* recover call site — which would drop the frame and
@@ -102,7 +103,18 @@ fn unique_id(v: &Value) -> String {
 /// until the socket closes.
 async fn raw_csms(listener: TcpListener) {
     let (stream, _) = listener.accept().await.expect("accept CP socket");
-    let mut ws = tokio_tungstenite::accept_async(stream)
+    // A Central System selects the offered subprotocol; the client refuses an
+    // answer that selects none.
+    #[allow(clippy::result_large_err)] // the callback's type is tungstenite's
+    let select = |request: &Request, mut response: Response| {
+        if let Some(offered) = request.headers().get("sec-websocket-protocol") {
+            response
+                .headers_mut()
+                .insert("sec-websocket-protocol", offered.clone());
+        }
+        Ok(response)
+    };
+    let mut ws = tokio_tungstenite::accept_hdr_async(stream, select)
         .await
         .expect("CP WebSocket handshake");
 
@@ -142,7 +154,7 @@ async fn raw_csms(listener: TcpListener) {
             _ => None,
         };
         if let Some(msg) = reply {
-            if ws.send(WsMessage::Text(msg)).await.is_err() {
+            if ws.send(WsMessage::Text(msg.into())).await.is_err() {
                 break;
             }
         }
@@ -258,7 +270,7 @@ async fn server_recv_loop_recovers_out_of_spec_call_error_over_the_wire() {
             if let Ok(v) = serde_json::from_str::<Value>(&text) {
                 if call_action(&v).is_some() {
                     let reply = out_of_spec_call_error(&unique_id(&v));
-                    if ws.send(WsMessage::Text(reply)).await.is_err() {
+                    if ws.send(WsMessage::Text(reply.into())).await.is_err() {
                         break;
                     }
                 }

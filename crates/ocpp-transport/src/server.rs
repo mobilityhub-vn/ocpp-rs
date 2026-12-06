@@ -2051,7 +2051,7 @@ mod tests {
 
         let call = Message::call("Heartbeat".to_string(), serde_json::json!({})).unwrap();
         let call_id = call.unique_id().to_string();
-        ws.send(WsMsg::Text(serde_json::to_string(&call).unwrap()))
+        ws.send(WsMsg::Text(serde_json::to_string(&call).unwrap().into()))
             .await
             .unwrap();
 
@@ -2083,7 +2083,7 @@ mod tests {
 
         let call = Message::call("UnknownAction".to_string(), serde_json::json!({})).unwrap();
         let call_id = call.unique_id().to_string();
-        ws.send(WsMsg::Text(serde_json::to_string(&call).unwrap()))
+        ws.send(WsMsg::Text(serde_json::to_string(&call).unwrap().into()))
             .await
             .unwrap();
 
@@ -2182,7 +2182,7 @@ mod tests {
         // the connection's activity, so it is not idle.
         for _ in 0..9 {
             let call = Message::call("Heartbeat".to_string(), serde_json::json!({})).unwrap();
-            ws.send(WsMsg::Text(serde_json::to_string(&call).unwrap()))
+            ws.send(WsMsg::Text(serde_json::to_string(&call).unwrap().into()))
                 .await
                 .unwrap();
             let _reply = timeout(Duration::from_secs(2), ws.next()).await.unwrap();
@@ -2296,10 +2296,9 @@ mod tests {
         let responder = tokio::spawn(async move {
             let (action, unique_id) = read_call(&mut cp).await;
             assert_eq!(action, "RemoteStartTransaction");
-            cp.send(WsMsg::Text(call_result_frame(
-                &unique_id,
-                serde_json::json!({ "status": "Accepted" }),
-            )))
+            cp.send(WsMsg::Text(
+                call_result_frame(&unique_id, serde_json::json!({ "status": "Accepted" })).into(),
+            ))
             .await
             .unwrap();
             cp // keep the socket alive until the call resolves
@@ -2324,10 +2323,9 @@ mod tests {
         let responder = tokio::spawn(async move {
             let (action, unique_id) = read_call(&mut cp).await;
             assert_eq!(action, "Reset");
-            cp.send(WsMsg::Text(call_result_frame(
-                &unique_id,
-                serde_json::json!({ "status": "Accepted" }),
-            )))
+            cp.send(WsMsg::Text(
+                call_result_frame(&unique_id, serde_json::json!({ "status": "Accepted" })).into(),
+            ))
             .await
             .unwrap();
             cp // keep the socket alive until the call resolves
@@ -2351,10 +2349,9 @@ mod tests {
         let responder = tokio::spawn(async move {
             let (action, unique_id) = read_call(&mut cp).await;
             assert_eq!(action, "RemoteStartTransaction");
-            cp.send(WsMsg::Text(call_result_frame(
-                &unique_id,
-                serde_json::json!({ "status": "Accepted" }),
-            )))
+            cp.send(WsMsg::Text(
+                call_result_frame(&unique_id, serde_json::json!({ "status": "Accepted" })).into(),
+            ))
             .await
             .unwrap();
             cp
@@ -2379,10 +2376,9 @@ mod tests {
             let (action, unique_id) = read_call(&mut cp).await;
             assert_eq!(action, "RemoteStopTransaction");
             // A CP that doesn't know the transaction id replies Rejected.
-            cp.send(WsMsg::Text(call_result_frame(
-                &unique_id,
-                serde_json::json!({ "status": "Rejected" }),
-            )))
+            cp.send(WsMsg::Text(
+                call_result_frame(&unique_id, serde_json::json!({ "status": "Rejected" })).into(),
+            ))
             .await
             .unwrap();
             cp
@@ -2406,15 +2402,18 @@ mod tests {
         let responder = tokio::spawn(async move {
             let (action, unique_id) = read_call(&mut cp).await;
             assert_eq!(action, "GetConfiguration");
-            cp.send(WsMsg::Text(call_result_frame(
-                &unique_id,
-                serde_json::json!({
-                    "configurationKey": [
-                        { "key": "HeartbeatInterval", "readonly": false, "value": "86400" }
-                    ],
-                    "unknownKey": ["Bogus"]
-                }),
-            )))
+            cp.send(WsMsg::Text(
+                call_result_frame(
+                    &unique_id,
+                    serde_json::json!({
+                        "configurationKey": [
+                            { "key": "HeartbeatInterval", "readonly": false, "value": "86400" }
+                        ],
+                        "unknownKey": ["Bogus"]
+                    }),
+                )
+                .into(),
+            ))
             .await
             .unwrap();
             cp
@@ -2449,10 +2448,9 @@ mod tests {
             let (action, unique_id) = read_call(&mut cp).await;
             assert_eq!(action, "ChangeConfiguration");
             // A read-only key is rejected by the CP.
-            cp.send(WsMsg::Text(call_result_frame(
-                &unique_id,
-                serde_json::json!({ "status": "Rejected" }),
-            )))
+            cp.send(WsMsg::Text(
+                call_result_frame(&unique_id, serde_json::json!({ "status": "Rejected" })).into(),
+            ))
             .await
             .unwrap();
             cp
@@ -2477,10 +2475,13 @@ mod tests {
             let (action, unique_id) = read_call(&mut cp).await;
             assert_eq!(action, "TriggerMessage");
             // A CP that doesn't support the requested message replies NotImplemented.
-            cp.send(WsMsg::Text(call_result_frame(
-                &unique_id,
-                serde_json::json!({ "status": "NotImplemented" }),
-            )))
+            cp.send(WsMsg::Text(
+                call_result_frame(
+                    &unique_id,
+                    serde_json::json!({ "status": "NotImplemented" }),
+                )
+                .into(),
+            ))
             .await
             .unwrap();
             cp
@@ -2504,10 +2505,9 @@ mod tests {
         let responder = tokio::spawn(async move {
             let (action, unique_id) = read_call(&mut cp).await;
             assert_eq!(action, "ClearCache");
-            cp.send(WsMsg::Text(call_result_frame(
-                &unique_id,
-                serde_json::json!({ "status": "Accepted" }),
-            )))
+            cp.send(WsMsg::Text(
+                call_result_frame(&unique_id, serde_json::json!({ "status": "Accepted" })).into(),
+            ))
             .await
             .unwrap();
             cp
@@ -2659,7 +2659,7 @@ mod tests {
                     None,
                 )))
                 .unwrap();
-            cp.send(WsMsg::Text(frame)).await.unwrap();
+            cp.send(WsMsg::Text(frame.into())).await.unwrap();
             cp
         });
 
@@ -2719,10 +2719,13 @@ mod tests {
 
         let responder = tokio::spawn(async move {
             let (_action, unique_id) = read_call(&mut cp).await;
-            cp.send(WsMsg::Text(call_result_frame(
-                &unique_id,
-                serde_json::json!({ "status": "Accepted", "extra": true }),
-            )))
+            cp.send(WsMsg::Text(
+                call_result_frame(
+                    &unique_id,
+                    serde_json::json!({ "status": "Accepted", "extra": true }),
+                )
+                .into(),
+            ))
             .await
             .unwrap();
             cp
@@ -2753,10 +2756,13 @@ mod tests {
 
         let responder = tokio::spawn(async move {
             let (_action, unique_id) = read_call(&mut cp).await;
-            cp.send(WsMsg::Text(call_result_frame(
-                &unique_id,
-                serde_json::json!({ "status": "Accepted", "extra": true }),
-            )))
+            cp.send(WsMsg::Text(
+                call_result_frame(
+                    &unique_id,
+                    serde_json::json!({ "status": "Accepted", "extra": true }),
+                )
+                .into(),
+            ))
             .await
             .unwrap();
             cp
@@ -2781,10 +2787,9 @@ mod tests {
 
         let responder = tokio::spawn(async move {
             let (_action, unique_id) = read_call(&mut cp).await;
-            cp.send(WsMsg::Text(call_result_frame(
-                &unique_id,
-                serde_json::json!({ "status": "Accepted" }),
-            )))
+            cp.send(WsMsg::Text(
+                call_result_frame(&unique_id, serde_json::json!({ "status": "Accepted" })).into(),
+            ))
             .await
             .unwrap();
             cp
@@ -2822,10 +2827,13 @@ mod tests {
 
         let responder = tokio::spawn(async move {
             let (_action, unique_id) = read_call(&mut cp).await;
-            cp.send(WsMsg::Text(call_result_frame(
-                &unique_id,
-                serde_json::json!({ "status": "Accepted", "extra": true }),
-            )))
+            cp.send(WsMsg::Text(
+                call_result_frame(
+                    &unique_id,
+                    serde_json::json!({ "status": "Accepted", "extra": true }),
+                )
+                .into(),
+            ))
             .await
             .unwrap();
             cp
@@ -2858,10 +2866,9 @@ mod tests {
             responders.push(tokio::spawn(async move {
                 let (_action, unique_id) = read_call(&mut cp).await;
                 let status = if accepted { "Accepted" } else { "Rejected" };
-                cp.send(WsMsg::Text(call_result_frame(
-                    &unique_id,
-                    serde_json::json!({ "status": status }),
-                )))
+                cp.send(WsMsg::Text(
+                    call_result_frame(&unique_id, serde_json::json!({ "status": status })).into(),
+                ))
                 .await
                 .unwrap();
                 cp
@@ -2954,10 +2961,9 @@ mod tests {
         let responder = tokio::spawn(async move {
             let (action, unique_id) = read_call(&mut cp_b).await;
             assert_eq!(action, "RemoteStartTransaction");
-            cp_b.send(WsMsg::Text(call_result_frame(
-                &unique_id,
-                serde_json::json!({ "status": "Accepted" }),
-            )))
+            cp_b.send(WsMsg::Text(
+                call_result_frame(&unique_id, serde_json::json!({ "status": "Accepted" })).into(),
+            ))
             .await
             .unwrap();
             cp_b
@@ -3020,7 +3026,7 @@ mod tests {
             let v: serde_json::Value = serde_json::from_str(&call_text).unwrap();
             v.get(1).and_then(|i| i.as_str()).unwrap().to_string()
         };
-        ws.send(WsMsg::Text(call_text)).await.unwrap();
+        ws.send(WsMsg::Text(call_text.into())).await.unwrap();
 
         // The reply must be the empty StatusNotification CALLRESULT (no regression).
         let frame = timeout(Duration::from_secs(2), ws.next())
@@ -3082,7 +3088,7 @@ mod tests {
         let (mut ws, _) = connect_async(ocpp_request(addr, "CP_BAD")).await.unwrap();
         // EchoHandler does no schema validation, so dispatch succeeds; only the
         // typed decode guards event emission. "Bogus" is not a ChargePointStatus.
-        ws.send(WsMsg::Text(status_notification_frame(1, "Bogus")))
+        ws.send(WsMsg::Text(status_notification_frame(1, "Bogus").into()))
             .await
             .unwrap();
 

@@ -8,7 +8,7 @@ a WebSocket server you can embed in a Charging Station Management System (CSMS),
 simulator that speaks both versions. The server does not store anything or expose an API of its own:
 it emits events and answers calls, and your application decides what to persist and how to bill.
 
-Released as `v1.0.0`. See [CHANGELOG.md](CHANGELOG.md).
+Released as `v1.1.0`. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Status
 
@@ -17,7 +17,7 @@ Released as `v1.0.0`. See [CHANGELOG.md](CHANGELOG.md).
 | OCPP 1.6J | Supported | All 39 messages (the 28 of the base spec and the 11 of the security extension) with schema validation, CSMS routing and events, and a full Charge Point simulator. Milestones M1 to M6. |
 | OCPP 2.0.1 | Supported | All 64 CALL messages and their CALLRESULTs, validated against the 2.0.1 FINAL JSON schemas, CSMS routing, and a Charge Point simulator that speaks 2.0.1. Milestone M7. |
 | OCPP 2.0 (before 2.0.1) | Not a target | Superseded by 2.0.1. The reference implementation (mobilityhouse/ocpp) has no 2.0 either. |
-| OCPP 2.1 | Not supported yet | Planned for 1.1. The 1.0 API is shaped so it can be added without a breaking release. |
+| OCPP 2.1 | Not supported yet | Planned for a later release. The API is shaped so it can be added without a breaking release. |
 | OCPP-S (SOAP) | Out of scope | |
 
 "Supported" means the message types, enums and payload rules are implemented and exercised by the
@@ -49,14 +49,25 @@ crate:
 
 ```toml
 [dependencies]
-mobilityhub-ocpp-transport = "1.0"
-mobilityhub-ocpp-messages  = "1.0"
-mobilityhub-ocpp-types     = "1.0"
+mobilityhub-ocpp-transport = "1.1"
+mobilityhub-ocpp-messages  = "1.1"
+mobilityhub-ocpp-types     = "1.1"
 ```
 
 To follow a tag in git instead, write
-`mobilityhub-ocpp-transport = { git = "https://github.com/mobilityhub-vn/ocpp-rs", tag = "v1.0.1" }`
+`mobilityhub-ocpp-transport = { git = "https://github.com/mobilityhub-vn/ocpp-rs", tag = "v1.1.0" }`
 (and the same for the others). 1.0.0 exists only as the git tag `v1.0.0`.
+
+1.1.0 breaks compatibility with 1.0 in a few places: read its
+[Breaking changes](CHANGELOG.md#110---2026-12-06) before upgrading.
+
+`wss://` uses `native-tls` (OpenSSL on Linux) by default. For rustls instead, with no system TLS library,
+turn the default off. rustls is stricter about the server's certificate
+([what changes](CHANGELOG.md#the-rustls-backend-is-stricter)):
+
+```toml
+mobilityhub-ocpp-transport = { version = "1.1", default-features = false, features = ["rustls"] }
+```
 
 The minimum supported Rust version is 1.88.
 
@@ -195,22 +206,23 @@ What it does not do is listed next.
 ## Known limitations
 
 - **No TLS termination and no HTTP Basic Auth in the server.** `OcppServer` accepts plain `ws://`. OCPP
-  security profiles 1 to 3 must be handled by a reverse proxy in front of it. The client side is built
-  with tokio-tungstenite's `native-tls` feature, so `wss://` URLs are accepted, but no test in this
-  repository connects over TLS.
+  security profiles 1 to 3 must be handled by a reverse proxy in front of it. The client connects to
+  `wss://` URLs with the system's root certificates, through `native-tls` or, as a feature, rustls. It
+  presents no client certificate and sends no HTTP Basic Auth.
 - **No persistence, metrics endpoint or HTTP API.** The host consumes `TransportEvent`s and stores or
   observes them itself. Logging goes through `tracing`; install a subscriber in your application.
 - **No rate limiting, backpressure or graceful drain.** `OcppServer::stop` aborts the serve task.
   Internal queues are unbounded `mpsc` channels, so `TransportConfig::message_buffer_size` is reserved
   and not read. `connection_timeout` bounds only the client's connect, and `enable_compression` has no
   effect (permessage-deflate is not negotiated).
-- **No Cargo features.** 1.0 has none; both OCPP versions, the client and the server are always compiled.
+- **Cargo features choose only the TLS backend** (`native-tls`, `rustls` or none). Both OCPP versions, the
+  client and the server are always compiled.
 - **Idle eviction is opt-in.** The server does not close quiet stations by itself. Call
   `OcppServer::cleanup_idle_connections` periodically to close stations that sent no frame for twice
   `TransportConfig::keep_alive_interval`; set that interval to at least half the heartbeat interval you
   hand out, or a healthy station is closed between two heartbeats.
 - **No automatic reconnect in the simulator.** `auto_reconnect`, `connection_retry_interval` and
-  `max_connection_retries` are present in `ChargePointConfig` but nothing reads them in 1.0.0. Call
+  `max_connection_retries` are present in `ChargePointConfig` but nothing reads them yet. Call
   `connect()` again yourself.
 - **No PKI in the simulator's security extension.** The 1.6J security extension (certificates,
   `GetLog`, `SignedUpdateFirmware`, `ExtendedTriggerMessage`) and its 2.0.1 counterparts judge a

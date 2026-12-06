@@ -10,6 +10,123 @@ one version number. Numbers like `#259` are GitHub issue or pull request numbers
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-06
+
+The client's WebSocket stack moves to `tokio-tungstenite` and `tungstenite` 0.30, and `wss://` gains a
+second TLS backend: **rustls**, as a Cargo feature. `native-tls` (OpenSSL on Linux) stays the default.
+
+### Breaking changes
+
+This minor release breaks compatibility on purpose, an exception to Semantic Versioning, made while 1.0
+had only just been published.
+
+A `"1.0"` requirement picks up 1.1.0 at the next `cargo update`. To stay on the previous release, pin
+every ocpp-rs crate to it, including the ones you use only through another:
+
+```toml
+mobilityhub-ocpp-types     = "=1.0.1"
+mobilityhub-ocpp-messages  = "=1.0.1"
+mobilityhub-ocpp-transport = "=1.0.1"
+mobilityhub-ocpp-cp        = "=1.0.1"
+```
+
+#### Public types (`ocpp-transport`)
+
+These now name types of `tokio-tungstenite` and `tungstenite` 0.30 (was 0.20) and `http` 1 (was 0.2).
+The public API of `ocpp-cp` names none of them.
+
+- `websocket::WebSocketConnection::new` takes the 0.30 `WebSocketStream<S>`.
+- `websocket::WebSocketConnection::into_inner` returns the 0.30 `WebSocketStream<S>`. Its `Message`
+  carries `Utf8Bytes` (text) and `Bytes` (binary, ping, pong) instead of `String` and `Vec<u8>`.
+- `websocket::client::connect` returns `WebSocketConnection<MaybeTlsStream<TcpStream>>` with the 0.30
+  `MaybeTlsStream`.
+- `websocket::server::validate_handshake_request` takes an `http` 1 `Request<()>`.
+- `impl From<tungstenite::Error> for TransportError` converts the 0.30 error.
+
+#### WebSocket handshake
+
+- The client (`ChargePoint`, `WebSocketClient`, `websocket::client::connect`) refuses a server whose
+  answer selects none of the subprotocols it offered, or one it did not offer. `connect` fails with
+  `TransportError::ProtocolError`; 1.0 accepted such an answer. OCPP-J tells a Central System that agrees
+  to none of them to answer without `Sec-WebSocket-Protocol` and close. A CSMS, or a test double, that
+  never sends the header can no longer be used.
+- `websocket::server::accept_connection` now selects the first of `TransportConfig::sub_protocols` that
+  the client offered, and records it in `connection_info().sub_protocol`. It also refuses a malformed
+  `Sec-WebSocket-Key`.
+- Each client connection, and each one from `accept_connection`, allocates a 128 KiB read buffer
+  (tungstenite's default).
+
+#### Cargo features
+
+`ocpp-transport` and `ocpp-cp` now have features. A dependency written with `default-features = false`
+gets no TLS backend, and its `wss://` connects fail with `TransportError::TlsError`.
+
+### Added
+
+- `ocpp-transport` and `ocpp-cp` features:
+  - `native-tls` (default): the platform's TLS library and trust store, as in 1.0.
+  - `rustls`: rustls 0.23 with the `ring` provider. No system TLS library.
+  - neither: no TLS; only `ws://` connects.
+- With both on, `native-tls` is used, so that a dependency turning `rustls` on does not change what an
+  application already does. To use rustls, turn the default off on every ocpp-rs crate that has it:
+
+  ```toml
+  mobilityhub-ocpp-transport = { version = "1.1", default-features = false, features = ["rustls"] }
+  ```
+
+- A `wss://` connect logs which backend it uses.
+- Integration tests of `wss://` against a local TLS server, and a CI job that builds and tests the
+  rustls-only client and the client with no TLS.
+
+### The rustls backend is stricter
+
+Moving from the default to `rustls` can cut a charge point off from its CSMS. Check the server first.
+
+- TLS 1.2 and 1.3 only.
+- ECDHE key exchange only (X25519, secp256r1, secp384r1), with AEAD cipher suites only (AES-GCM,
+  ChaCha20-Poly1305). A server that offers only RSA key exchange, finite-field Diffie-Hellman or CBC
+  suites cannot be reached. There is no post-quantum key exchange.
+- The server's name must be in the certificate's subjectAltName, as a DNS name or an IP address. The
+  commonName is not read.
+- The server certificate must be X.509 v3 and must not be a CA certificate (so a self-signed certificate
+  marked `CA:TRUE` cannot serve as the server's own). An extended key usage, when present, must include
+  server authentication.
+- Signatures must be RSA (keys of 2048 to 8192 bits), ECDSA on P-256 or P-384, or Ed25519, with a SHA-2
+  hash where one applies: no SHA-1 and no P-521.
+- The server must send its intermediate certificates; none are fetched.
+- Roots come from the operating system's store. If `SSL_CERT_FILE` or `SSL_CERT_DIR` is set, only the
+  certificates they name are trusted, on every platform. A connect that finds no usable root fails.
+- OpenSSL's configuration does not apply.
+- A refused certificate and other failures rustls reports are `TransportError::TlsError`, with rustls's
+  messages.
+- Building `ring` needs a C compiler.
+- The client hands the `ring` provider to rustls itself: an application installs nothing, and a provider
+  it did install is not used by these connections. This does turn on rustls's `ring` feature for the
+  whole build. An application that also enables `aws-lc-rs` (rustls's default) then has two providers,
+  and its own `ClientConfig::builder()` or `ServerConfig::builder()` calls panic unless it first calls
+  `CryptoProvider::install_default`.
+
+### OCPP 1.6J security whitepaper
+
+Checked against [the copy in this repository](docs/ocpp/v16/ocpp-1.6-security-whitepaper-edition-2.pdf).
+This is not a statement of conformance with any security profile, and nothing was checked against OCPP
+2.0.1.
+
+- It puts the Central System's name in the certificate's commonName (A00.FR.510) and advises against a
+  subjectAltName. **The `rustls` backend refuses a certificate made that way.** The default backend
+  accepts one only on Linux with OpenSSL older than 4.1, and only when the URL gives the server's DNS
+  name: OpenSSL 4.1 no longer reads the commonName, and an IP address is matched against the
+  subjectAltName only. 1.0 behaved the same way on the same system. Put the name in the subjectAltName.
+- It lets a Charge Point support either the two `TLS_ECDHE_ECDSA_WITH_AES_*_GCM` suites or the two
+  `TLS_RSA_WITH_AES_*_GCM` suites (A00.FR.318, A00.FR.422). The `rustls` backend offers the ECDHE pair
+  and none of the `TLS_RSA` suites.
+
+### Changed
+
+- The demo Docker image is built without a TLS backend (the demo CSMS speaks plain `ws://`) and no
+  longer needs the OpenSSL packages.
+- OCPP 2.1, which the 1.0.0 notes expected in 1.1, is not in this release.
+
 ## [1.0.1] - 2026-12-05
 
 The first release on crates.io. The code is the same as 1.0.0.
@@ -496,6 +613,7 @@ syncs to 1.0.0, from the history of those paths:
 To list every commit that touched the copied paths since the last sync, run
 `git log --oneline <last-synced-commit>..v1.0.0 -- crates/ocpp-types/src crates/ocpp-messages/src/v16j.rs crates/ocpp-messages/src/validation.rs`.
 
-[Unreleased]: https://github.com/mobilityhub-vn/ocpp-rs/compare/v1.0.1...HEAD
+[Unreleased]: https://github.com/mobilityhub-vn/ocpp-rs/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/mobilityhub-vn/ocpp-rs/releases/tag/v1.1.0
 [1.0.1]: https://github.com/mobilityhub-vn/ocpp-rs/releases/tag/v1.0.1
 [1.0.0]: https://github.com/mobilityhub-vn/ocpp-rs/releases/tag/v1.0.0

@@ -420,7 +420,7 @@ mod ws_tests {
     /// Send `call`, return the single text frame the server replies with.
     async fn round_trip(addr: SocketAddr, cp_id: &str, call: &Message) -> String {
         let (mut ws, _) = connect_async(ocpp_request(addr, cp_id)).await.unwrap();
-        ws.send(WsMsg::Text(serde_json::to_string(call).unwrap()))
+        ws.send(WsMsg::Text(serde_json::to_string(call).unwrap().into()))
             .await
             .unwrap();
         let frame = timeout(Duration::from_secs(2), ws.next())
@@ -429,7 +429,7 @@ mod ws_tests {
             .expect("stream ended")
             .expect("WS error");
         match frame {
-            WsMsg::Text(t) => t,
+            WsMsg::Text(t) => t.to_string(),
             other => panic!("expected text frame, got {other:?}"),
         }
     }

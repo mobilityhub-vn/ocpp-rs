@@ -125,7 +125,7 @@ impl WebSocketClient {
                             Some(message) => {
                                 match serde_json::to_string(&message) {
                                     Ok(json) => {
-                                        if let Err(e) = ws_sink.send(WsMessage::Text(json)).await {
+                                        if let Err(e) = ws_sink.send(WsMessage::Text(json.into())).await {
                                             error!("Failed to send WS frame: {}", e);
                                             break 'run;
                                         }
@@ -173,7 +173,7 @@ impl WebSocketClient {
                                                         match serde_json::to_string(&response) {
                                                             Ok(resp_json) => {
                                                                 if let Err(e) = ws_sink
-                                                                    .send(WsMessage::Text(resp_json))
+                                                                    .send(WsMessage::Text(resp_json.into()))
                                                                     .await
                                                                 {
                                                                     error!(
@@ -240,7 +240,7 @@ impl WebSocketClient {
                                             );
                                             if let Ok(reply) = serde_json::to_string(&reply) {
                                                 if ws_sink
-                                                    .send(WsMessage::Text(reply))
+                                                    .send(WsMessage::Text(reply.into()))
                                                     .await
                                                     .is_err()
                                                 {

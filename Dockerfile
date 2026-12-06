@@ -9,15 +9,11 @@
 
 FROM rust:1.88-slim AS builder
 
-# native-tls (used by the WebSocket client) links OpenSSL.
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends pkg-config libssl-dev \
-    && rm -rf /var/lib/apt/lists/*
-
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
-RUN cargo build --release --locked -p mobilityhub-ocpp-transport --example csms
+# The demo CSMS speaks plain ws://, so it is built without a TLS backend.
+RUN cargo build --release --locked -p mobilityhub-ocpp-transport --example csms --no-default-features
 
 FROM debian:bookworm-slim AS runtime
 
@@ -26,7 +22,7 @@ FROM debian:bookworm-slim AS runtime
 # debian:bookworm-slim on 2026-12-05).
 RUN apt-get update \
     && apt-get upgrade -y --no-install-recommends \
-    && apt-get install -y --no-install-recommends ca-certificates libssl3 \
+    && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && addgroup --gid 1001 --system ocpp \
     && adduser --uid 1001 --system --ingroup ocpp --no-create-home --shell /bin/false ocpp

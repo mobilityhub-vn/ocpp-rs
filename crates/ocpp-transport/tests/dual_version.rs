@@ -60,7 +60,7 @@ async fn connect(addr: SocketAddr, cp_id: &str, offer: &str) -> Ws {
 /// Send a CALL and return the reply frame as JSON.
 async fn call(ws: &mut Ws, action: &str, payload: Value) -> Value {
     let call = Message::call(action.to_string(), payload).unwrap();
-    ws.send(WsMsg::Text(serde_json::to_string(&call).unwrap()))
+    ws.send(WsMsg::Text(serde_json::to_string(&call).unwrap().into()))
         .await
         .unwrap();
     let frame = timeout(Duration::from_secs(2), ws.next())
@@ -234,7 +234,7 @@ async fn one_listener_serves_each_station_in_its_own_version() {
 /// Send raw text and return the reply frame as JSON, or `None` if nothing came
 /// back within 300 ms.
 async fn send_raw(ws: &mut Ws, text: &str) -> Option<Value> {
-    ws.send(WsMsg::Text(text.to_string())).await.unwrap();
+    ws.send(WsMsg::Text(text.to_string().into())).await.unwrap();
     match timeout(Duration::from_millis(300), ws.next()).await {
         Ok(Some(Ok(WsMsg::Text(text)))) => Some(serde_json::from_str(&text).unwrap()),
         Ok(other) => panic!("expected a text frame, got {other:?}"),
@@ -408,7 +408,7 @@ async fn a_malformed_call_result_fails_the_call_at_once() {
         };
         let frame: Value = serde_json::from_str(&text).unwrap();
         let reply = json!([3, frame[1]]).to_string();
-        station.send(WsMsg::Text(reply)).await.unwrap();
+        station.send(WsMsg::Text(reply.into())).await.unwrap();
         station
     };
     let call = timeout(Duration::from_secs(5), server.clear_cache("CP-BAD"));

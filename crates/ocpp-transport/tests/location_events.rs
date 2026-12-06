@@ -178,7 +178,7 @@ type CpWs =
 /// Send `call` and await the single response frame, asserting it is a CALLRESULT.
 async fn round_trip_accepted(ws: &mut CpWs, call: &Message) {
     ws.send(WsMsg::Text(
-        serde_json::to_string(call).expect("serialise CALL"),
+        serde_json::to_string(call).expect("serialise CALL").into(),
     ))
     .await
     .expect("send CALL");
@@ -188,7 +188,7 @@ async fn round_trip_accepted(ws: &mut CpWs, call: &Message) {
         .expect("stream ended before a response")
         .expect("WS error");
     let text = match frame {
-        WsMsg::Text(t) => t,
+        WsMsg::Text(t) => t.to_string(),
         other => panic!("expected a text response frame, got {other:?}"),
     };
     assert!(

@@ -20,14 +20,30 @@ name = "ocpp_transport"
 [lints]
 workspace = true
 
+# The TLS backend of the client's `wss://` connections. With both on,
+# `native-tls` is used, so that turning `rustls` on never changes what an
+# application already does: for rustls, set `default-features = false`.
+# With neither, only `ws://` connects.
+[features]
+default = ["native-tls"]
+# The platform's TLS library (OpenSSL on Linux), as in 1.0.
+native-tls = ["tokio-tungstenite/native-tls"]
+# rustls with the `ring` provider and the platform's root certificates: no
+# system TLS library. It reads a server's name from the subjectAltName only.
+rustls = ["dep:rustls", "dep:rustls-native-certs", "tokio-tungstenite/rustls-tls-native-roots"]
+
 [dependencies]
-mobilityhub-ocpp-types = { path = "../ocpp-types", version = "1.0.1" }
-mobilityhub-ocpp-messages = { path = "../ocpp-messages", version = "1.0.1" }
+mobilityhub-ocpp-types = { path = "../ocpp-types", version = "1.1.0" }
+mobilityhub-ocpp-messages = { path = "../ocpp-messages", version = "1.1.0" }
 tokio = { workspace = true }
 tokio-util = "0.7"
 tokio-stream = { workspace = true }
 tokio-tungstenite = { workspace = true }
 tungstenite = { workspace = true }
+# The `rustls` feature. The client passes the `ring` provider to rustls itself,
+# so it never depends on a process-wide default.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+rustls-native-certs = { version = "0.8", optional = true }
 hyper = { version = "1.0", features = ["full"] }
 axum = { version = "0.7", features = ["ws", "macros"] }
 serde = { workspace = true }
@@ -48,3 +64,8 @@ url = "2.4"
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros"] }
 proptest = { workspace = true }
+# The `wss://` integration test: a local TLS server with certificates made at
+# run time, whichever backend the client has. `ring` only, like the client.
+rcgen = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

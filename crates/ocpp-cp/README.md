@@ -60,8 +60,11 @@ CSMS in development and CI. It is not meant to run on real charging hardware.
 ## Use
 
 ```toml
-mobilityhub-ocpp-cp = "1.0"
+mobilityhub-ocpp-cp = "1.1"
 ```
+
+`wss://` uses `native-tls` by default. For rustls: `default-features = false, features = ["rustls"]`
+([the backends](../ocpp-transport/README.md#tls-backend)).
 
 ```rust,ignore
 use ocpp_cp::{ChargePoint, ChargePointConfig};
