@@ -81,7 +81,7 @@ jobs:
     - name: no TLS backend
       run: |
         cargo clippy $PKGS --no-default-features --all-targets -- -D warnings
-        cargo test -p mobilityhub-ocpp-transport --no-default-features --test wss_tls
+        cargo test -p mobilityhub-ocpp-transport --no-default-features
 
   test:
     name: Test Suite (${{ matrix.rust }})

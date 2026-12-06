@@ -74,6 +74,7 @@ gets no TLS backend, and its `wss://` connects fail with `TransportError::TlsErr
   mobilityhub-ocpp-transport = { version = "1.1", default-features = false, features = ["rustls"] }
   ```
 
+- A `wss://` connect logs which backend it uses.
 - Integration tests of `wss://` against a local TLS server, and a CI job that builds and tests the
   rustls-only client and the client with no TLS.
 
@@ -112,8 +113,10 @@ This is not a statement of conformance with any security profile, and nothing wa
 2.0.1.
 
 - It puts the Central System's name in the certificate's commonName (A00.FR.510) and advises against a
-  subjectAltName. **The `rustls` backend refuses a certificate made that way.** With the default backend
-  on Linux, OpenSSL reads the commonName when there is no subjectAltName.
+  subjectAltName. **The `rustls` backend refuses a certificate made that way.** The default backend
+  accepts one only on Linux with OpenSSL older than 4.1, and only when the URL gives the server's DNS
+  name: OpenSSL 4.1 no longer reads the commonName, and an IP address is matched against the
+  subjectAltName only. 1.0 behaved the same way on the same system. Put the name in the subjectAltName.
 - It lets a Charge Point support either the two `TLS_ECDHE_ECDSA_WITH_AES_*_GCM` suites or the two
   `TLS_RSA_WITH_AES_*_GCM` suites (A00.FR.318, A00.FR.422). The `rustls` backend offers the ECDHE pair
   and none of the `TLS_RSA` suites.

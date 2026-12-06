@@ -60,9 +60,9 @@ mobilityhub-ocpp-transport = "1.1"
 | `default-features = false, features = ["rustls"]` | rustls with `ring`, the platform's root certificates |
 | `default-features = false` | nothing: only `ws://` connects |
 
-With both features on, `native-tls` is used. rustls refuses some servers `native-tls` accepts, among them
-a certificate that names the server only in its commonName
-([what changes](../../CHANGELOG.md#the-rustls-backend-is-stricter)).
+With both features on, `native-tls` is used, and a `wss://` connect logs the backend. rustls refuses some
+servers `native-tls` accepts ([what changes](../../CHANGELOG.md#the-rustls-backend-is-stricter)). A
+certificate that names the server only in its commonName is refused by rustls, and by OpenSSL from 4.1.
 
 ```rust,ignore
 use ocpp_transport::{central_system_service, CentralSystemConfig, TransportConfig, TransportEvent};

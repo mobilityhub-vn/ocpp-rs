@@ -188,6 +188,15 @@ pub mod client {
     };
     use url::Url;
 
+    /// The backend this build uses for `wss://`, for the log.
+    const TLS_BACKEND: &str = if cfg!(feature = "native-tls") {
+        "native-tls"
+    } else if cfg!(feature = "rustls") {
+        "rustls"
+    } else {
+        "none"
+    };
+
     /// An open client socket and the server's answer to the handshake.
     type Opened = (WebSocketStream<MaybeTlsStream<TcpStream>>, Response);
 
@@ -329,14 +338,17 @@ pub mod client {
         // Create WebSocket configuration
         let ws_config = websocket_config(config);
 
-        let (ws_stream, response) = timeout(
-            config.connection_timeout,
-            open(request, ws_config, url.scheme() == "wss"),
-        )
-        .await
-        .map_err(|_| TransportError::Timeout {
-            timeout_secs: config.connection_timeout.as_secs(),
-        })??;
+        let secure = url.scheme() == "wss";
+        if secure {
+            info!("TLS backend for wss://: {TLS_BACKEND}");
+        }
+
+        let (ws_stream, response) =
+            timeout(config.connection_timeout, open(request, ws_config, secure))
+                .await
+                .map_err(|_| TransportError::Timeout {
+                    timeout_secs: config.connection_timeout.as_secs(),
+                })??;
 
         info!("WebSocket connection established");
         debug!("Server response: {:?}", response);
@@ -387,16 +399,20 @@ pub mod server {
         let mut selected = None;
         #[allow(clippy::result_large_err)] // the callback's type is tungstenite's
         let select = |request: &Request, mut response: Response| {
-            let offered = request
+            // A client may send the header more than once (RFC 6455, 11.3.4).
+            let offered: Vec<&str> = request
                 .headers()
-                .get("sec-websocket-protocol")
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or_default();
+                .get_all("sec-websocket-protocol")
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .flat_map(|value| value.split(','))
+                .map(str::trim)
+                .collect();
             // Server preference order, as in `OcppServer`.
             let agreed = config
                 .sub_protocols
                 .iter()
-                .find(|accepted| offered.split(',').any(|o| o.trim() == accepted.as_str()));
+                .find(|accepted| offered.contains(&accepted.as_str()));
             if let Some((protocol, value)) = agreed.and_then(|p| Some((p, p.parse().ok()?))) {
                 response
                     .headers_mut()

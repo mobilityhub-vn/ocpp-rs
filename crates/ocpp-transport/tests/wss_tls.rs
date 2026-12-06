@@ -76,8 +76,8 @@ mod with_a_backend {
     }
 
     /// Listens on loopback with a certificate signed by `ca` and echoes one frame.
-    /// Returns the URL to connect to.
-    async fn tls_echo_server(ca: &Ca, params: CertificateParams) -> String {
+    /// Returns the URL to connect to, which names the server `host`.
+    async fn tls_echo_server(ca: &Ca, params: CertificateParams, host: &str) -> String {
         let key = KeyPair::generate().unwrap();
         let certificate: CertificateDer<'static> = params.signed_by(&key, ca).unwrap().into();
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
@@ -111,7 +111,7 @@ mod with_a_backend {
             let _ = socket.close(None).await;
         });
 
-        format!("wss://{address}/ocpp/CP001")
+        format!("wss://{host}:{}/ocpp/CP001", address.port())
     }
 
     fn runtime() -> tokio::runtime::Runtime {
@@ -121,10 +121,10 @@ mod with_a_backend {
             .unwrap()
     }
 
-    /// The error of connecting to a server that presents `params` signed by `ca`.
-    fn refusal(ca: &Ca, params: CertificateParams) -> TransportError {
+    /// The error of connecting to `host`, which presents `params` signed by `ca`.
+    fn refusal(ca: &Ca, params: CertificateParams, host: &str) -> TransportError {
         runtime().block_on(async {
-            let url = tls_echo_server(ca, params).await;
+            let url = tls_echo_server(ca, params, host).await;
             let config = TransportConfig::default();
             match connect(&url, &config.sub_protocols, &config).await {
                 Ok(_) => panic!("the certificate should have been refused"),
@@ -141,7 +141,7 @@ mod with_a_backend {
     fn a_trusted_server_exchanges_a_frame() {
         let ca = trusted_ca();
         runtime().block_on(async {
-            let url = tls_echo_server(ca, for_loopback()).await;
+            let url = tls_echo_server(ca, for_loopback(), "127.0.0.1").await;
             let config = TransportConfig::default();
             let mut connection = connect(&url, &config.sub_protocols, &config)
                 .await
@@ -168,7 +168,7 @@ mod with_a_backend {
     #[test]
     fn an_untrusted_certificate_is_a_tls_error() {
         trusted_ca();
-        let error = refusal(&new_ca("another CA"), for_loopback());
+        let error = refusal(&new_ca("another CA"), for_loopback(), "127.0.0.1");
         assert!(
             matches!(&error, TransportError::TlsError { message } if message.contains("certificate")),
             "{error:?}"
@@ -189,34 +189,49 @@ mod with_a_backend {
     #[test]
     fn rustls_refuses_a_name_in_the_common_name_alone() {
         let ca = trusted_ca();
-        let error = refusal(ca, named_in_common_name("127.0.0.1"));
+        let error = refusal(ca, named_in_common_name("localhost"), "localhost");
         assert!(
             matches!(&error, TransportError::TlsError { message } if message.contains("certificate")),
             "{error:?}"
         );
     }
 
-    /// OpenSSL reads the commonName when there is no subjectAltName, so a Central
-    /// System set up the whitepaper's way stays reachable with the default backend.
+    /// OpenSSL before 4.1 reads the commonName for a DNS name when there is no
+    /// subjectAltName, so a Central System set up the whitepaper's way stays
+    /// reachable with the default backend. OpenSSL 4.1 stopped doing that: if this
+    /// fails on a newer system, the 1.1.0 notes say why.
     #[cfg(all(feature = "native-tls", target_os = "linux"))]
     #[test]
-    fn native_tls_accepts_a_name_in_the_common_name_alone() {
+    fn native_tls_accepts_a_dns_name_in_the_common_name_alone() {
         let ca = trusted_ca();
         runtime().block_on(async {
-            let url = tls_echo_server(ca, named_in_common_name("127.0.0.1")).await;
+            let url = tls_echo_server(ca, named_in_common_name("localhost"), "localhost").await;
             let config = TransportConfig::default();
             let mut connection = connect(&url, &config.sub_protocols, &config)
                 .await
-                .expect("a CN-only certificate with the right name");
+                .expect("a CN-only certificate with the right DNS name");
             connection.close().await.unwrap();
         });
     }
 
-    /// The commonName is checked, not ignored.
+    /// The name is checked: a certificate of the trusted CA for another server is
+    /// refused.
     #[test]
     fn another_name_in_the_common_name_is_a_tls_error() {
         let ca = trusted_ca();
-        let error = refusal(ca, named_in_common_name("another.example"));
+        let error = refusal(ca, named_in_common_name("another.example"), "localhost");
+        assert!(
+            matches!(&error, TransportError::TlsError { message } if message.contains("certificate")),
+            "{error:?}"
+        );
+    }
+
+    /// An IP address is matched against the subjectAltName only, by every
+    /// backend.
+    #[test]
+    fn an_ip_address_in_the_common_name_alone_is_a_tls_error() {
+        let ca = trusted_ca();
+        let error = refusal(ca, named_in_common_name("127.0.0.1"), "127.0.0.1");
         assert!(
             matches!(&error, TransportError::TlsError { message } if message.contains("certificate")),
             "{error:?}"
