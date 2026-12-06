@@ -58,8 +58,16 @@ To follow a tag in git instead, write
 `mobilityhub-ocpp-transport = { git = "https://github.com/mobilityhub-vn/ocpp-rs", tag = "v1.1.0" }`
 (and the same for the others). 1.0.0 exists only as the git tag `v1.0.0`.
 
-1.1.0 moved TLS to rustls and breaks compatibility with 1.0 in a few places: read its
+1.1.0 breaks compatibility with 1.0 in a few places: read its
 [Breaking changes](CHANGELOG.md#110---2026-12-06) before upgrading.
+
+`wss://` uses `native-tls` (OpenSSL on Linux) by default. For rustls instead, with no system TLS library,
+turn the default off. rustls is stricter about the server's certificate
+([what changes](CHANGELOG.md#the-rustls-backend-is-stricter)):
+
+```toml
+mobilityhub-ocpp-transport = { version = "1.1", default-features = false, features = ["rustls"] }
+```
 
 The minimum supported Rust version is 1.88.
 
@@ -199,17 +207,16 @@ What it does not do is listed next.
 
 - **No TLS termination and no HTTP Basic Auth in the server.** `OcppServer` accepts plain `ws://`. OCPP
   security profiles 1 to 3 must be handled by a reverse proxy in front of it. The client connects to
-  `wss://` URLs with rustls and the system's root certificates: TLS 1.2 and 1.3 with ECDHE only, and the
-  server's name must be in the certificate's subjectAltName (the
-  [1.1.0 notes](CHANGELOG.md#110---2026-12-06) list the rules). It presents no client certificate and
-  sends no HTTP Basic Auth.
+  `wss://` URLs with the system's root certificates, through `native-tls` or, as a feature, rustls. It
+  presents no client certificate and sends no HTTP Basic Auth.
 - **No persistence, metrics endpoint or HTTP API.** The host consumes `TransportEvent`s and stores or
   observes them itself. Logging goes through `tracing`; install a subscriber in your application.
 - **No rate limiting, backpressure or graceful drain.** `OcppServer::stop` aborts the serve task.
   Internal queues are unbounded `mpsc` channels, so `TransportConfig::message_buffer_size` is reserved
   and not read. `connection_timeout` bounds only the client's connect, and `enable_compression` has no
   effect (permessage-deflate is not negotiated).
-- **No Cargo features.** There are none; both OCPP versions, the client and the server are always compiled.
+- **Cargo features choose only the TLS backend** (`native-tls`, `rustls` or none). Both OCPP versions, the
+  client and the server are always compiled.
 - **Idle eviction is opt-in.** The server does not close quiet stations by itself. Call
   `OcppServer::cleanup_idle_connections` periodically to close stations that sent no frame for twice
   `TransportConfig::keep_alive_interval`; set that interval to at least half the heartbeat interval you

@@ -38,10 +38,9 @@ tokio = { version = "1.35", features = ["full"] }
 tokio-stream = "0.1"
 
 # WebSocket and HTTP
-# TLS for `wss://` is rustls (the `ring` provider, see
-# crates/ocpp-transport/Cargo.toml) with the operating system's root
-# certificates: no OpenSSL or other system TLS library.
-tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
+# No TLS here: the backend for `wss://` is a feature of ocpp-transport
+# (`native-tls`, the default, or `rustls`).
+tokio-tungstenite = "0.30"
 tungstenite = "0.30"
 
 # Serialization

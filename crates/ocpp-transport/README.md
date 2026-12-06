@@ -40,9 +40,9 @@ and ready-made CSMS builders. It builds on [`ocpp-types`](../ocpp-types) and
   (`BootNotificationV201`, `StatusNotificationV201`, `MeterValuesV201`, `TransactionEventV201`, each with
   the whole request). A typed event is sent only after the handler accepted the CALL.
 - **Client**: `WebSocketClient::new(url, config, handler)` connects and runs the send and receive tasks;
-  `PendingCallMap` correlates calls with responses. `ocpp-cp` is its main user. A `wss://` URL uses rustls
-  with the system's root certificates ([what it accepts](../../CHANGELOG.md#110---2026-12-06)), and the
-  server has to select one of the offered subprotocols.
+  `PendingCallMap` correlates calls with responses. `ocpp-cp` is its main user. The server has to select
+  one of the offered subprotocols. A `wss://` URL uses the TLS backend the crate was built with: see
+  "TLS backend" below.
 - **`TransportConfig`**: `max_message_size`, `call_timeout`, `sub_protocols` (default both `ocpp1.6` and
   `ocpp2.0.1`), and others. `message_buffer_size` and `enable_compression` are reserved and have no effect.
 
@@ -51,6 +51,18 @@ and ready-made CSMS builders. It builds on [`ocpp-types`](../ocpp-types) and
 ```toml
 mobilityhub-ocpp-transport = "1.1"
 ```
+
+### TLS backend
+
+| Features | `wss://` uses |
+| --- | --- |
+| default (`native-tls`) | the platform's TLS library and trust store (OpenSSL on Linux) |
+| `default-features = false, features = ["rustls"]` | rustls with `ring`, the platform's root certificates |
+| `default-features = false` | nothing: only `ws://` connects |
+
+With both features on, `native-tls` is used. rustls refuses some servers `native-tls` accepts, among them
+a certificate that names the server only in its commonName
+([what changes](../../CHANGELOG.md#the-rustls-backend-is-stricter)).
 
 ```rust,ignore
 use ocpp_transport::{central_system_service, CentralSystemConfig, TransportConfig, TransportEvent};

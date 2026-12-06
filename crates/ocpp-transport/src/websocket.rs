@@ -175,12 +175,71 @@ fn websocket_config(config: &TransportConfig) -> WebSocketConfig {
 }
 
 /// WebSocket client utilities
+///
+/// The TLS backend of `wss://` is chosen when the crate is built: `native-tls`
+/// (the default feature), else `rustls`, else none. With both features on it is
+/// `native-tls`.
 pub mod client {
     use super::*;
-    use rustls::{crypto::ring, ClientConfig, RootCertStore};
-    use std::sync::Arc;
-    use tokio_tungstenite::{connect_async_tls_with_config, Connector};
+    use tokio::net::TcpStream;
+    use tokio_tungstenite::{
+        tungstenite::{handshake::client::Response, http::Request},
+        MaybeTlsStream,
+    };
     use url::Url;
+
+    /// An open client socket and the server's answer to the handshake.
+    type Opened = (WebSocketStream<MaybeTlsStream<TcpStream>>, Response);
+
+    /// Opens the socket. tokio-tungstenite's own connector is `native-tls`
+    /// whenever that is compiled in: the platform's TLS library and trust store.
+    #[cfg(feature = "native-tls")]
+    async fn open(
+        request: Request<()>,
+        config: WebSocketConfig,
+        _secure: bool,
+    ) -> TransportResult<Opened> {
+        tokio_tungstenite::connect_async_with_config(request, Some(config), false)
+            .await
+            .map_err(TransportError::from)
+    }
+
+    /// Opens the socket with rustls. Only `wss://` (`secure`) needs a TLS
+    /// configuration, so a `ws://` connect never reads the system's certificates.
+    #[cfg(all(feature = "rustls", not(feature = "native-tls")))]
+    async fn open(
+        request: Request<()>,
+        config: WebSocketConfig,
+        secure: bool,
+    ) -> TransportResult<Opened> {
+        let connector = if secure {
+            Some(tokio_tungstenite::Connector::Rustls(rustls_config()?))
+        } else {
+            None
+        };
+        tokio_tungstenite::connect_async_tls_with_config(request, Some(config), false, connector)
+            .await
+            .map_err(TransportError::from)
+    }
+
+    /// Opens a plain socket: this build cannot do `wss://`.
+    #[cfg(not(any(feature = "native-tls", feature = "rustls")))]
+    async fn open(
+        request: Request<()>,
+        config: WebSocketConfig,
+        secure: bool,
+    ) -> TransportResult<Opened> {
+        if secure {
+            return Err(TransportError::TlsError {
+                message: "this build has no TLS backend: enable the `native-tls` or the \
+                          `rustls` feature of mobilityhub-ocpp-transport"
+                    .to_string(),
+            });
+        }
+        tokio_tungstenite::connect_async_with_config(request, Some(config), false)
+            .await
+            .map_err(TransportError::from)
+    }
 
     /// The rustls configuration for a `wss://` connection: TLS 1.2 and 1.3, the
     /// operating system's root certificates (or those named by `SSL_CERT_FILE`
@@ -189,7 +248,11 @@ pub mod client {
     /// The `ring` provider is passed explicitly. Left to itself, rustls's
     /// `ClientConfig::builder()` reads a process-wide provider and panics when
     /// none is installed and the build's features do not name exactly one.
-    fn tls_config() -> TransportResult<Arc<ClientConfig>> {
+    #[cfg(all(feature = "rustls", not(feature = "native-tls")))]
+    fn rustls_config() -> TransportResult<std::sync::Arc<rustls::ClientConfig>> {
+        use rustls::{crypto::ring, ClientConfig, RootCertStore};
+        use std::sync::Arc;
+
         let loaded = rustls_native_certs::load_native_certs();
         if !loaded.errors.is_empty() {
             warn!(
@@ -266,23 +329,14 @@ pub mod client {
         // Create WebSocket configuration
         let ws_config = websocket_config(config);
 
-        // Only `wss://` needs TLS, so a `ws://` connect never reads the system's
-        // certificate store.
-        let connector = if url.scheme() == "wss" {
-            Some(Connector::Rustls(tls_config()?))
-        } else {
-            None
-        };
-
         let (ws_stream, response) = timeout(
             config.connection_timeout,
-            connect_async_tls_with_config(request, Some(ws_config), false, connector),
+            open(request, ws_config, url.scheme() == "wss"),
         )
         .await
         .map_err(|_| TransportError::Timeout {
             timeout_secs: config.connection_timeout.as_secs(),
-        })?
-        .map_err(TransportError::from)?;
+        })??;
 
         info!("WebSocket connection established");
         debug!("Server response: {:?}", response);

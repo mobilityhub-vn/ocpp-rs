@@ -12,8 +12,8 @@ one version number. Numbers like `#259` are GitHub issue or pull request numbers
 
 ## [1.1.0] - 2026-12-06
 
-The client's WebSocket and TLS stack moves from native-tls (OpenSSL on Linux) to **rustls**, with
-`tokio-tungstenite` and `tungstenite` 0.30.
+The client's WebSocket stack moves to `tokio-tungstenite` and `tungstenite` 0.30, and `wss://` gains a
+second TLS backend: **rustls**, as a Cargo feature. `native-tls` (OpenSSL on Linux) stays the default.
 
 ### Breaking changes
 
@@ -39,7 +39,7 @@ The public API of `ocpp-cp` names none of them.
 - `websocket::WebSocketConnection::into_inner` returns the 0.30 `WebSocketStream<S>`. Its `Message`
   carries `Utf8Bytes` (text) and `Bytes` (binary, ping, pong) instead of `String` and `Vec<u8>`.
 - `websocket::client::connect` returns `WebSocketConnection<MaybeTlsStream<TcpStream>>` with the 0.30
-  `MaybeTlsStream`; a `wss://` stream is its `Rustls` variant.
+  `MaybeTlsStream`.
 - `websocket::server::validate_handshake_request` takes an `http` 1 `Request<()>`.
 - `impl From<tungstenite::Error> for TransportError` converts the 0.30 error.
 
@@ -56,7 +56,30 @@ The public API of `ocpp-cp` names none of them.
 - Each client connection, and each one from `accept_connection`, allocates a 128 KiB read buffer
   (tungstenite's default).
 
-#### TLS (`wss://`, client side; `OcppServer` still has no TLS)
+#### Cargo features
+
+`ocpp-transport` and `ocpp-cp` now have features. A dependency written with `default-features = false`
+gets no TLS backend, and its `wss://` connects fail with `TransportError::TlsError`.
+
+### Added
+
+- `ocpp-transport` and `ocpp-cp` features:
+  - `native-tls` (default): the platform's TLS library and trust store, as in 1.0.
+  - `rustls`: rustls 0.23 with the `ring` provider. No system TLS library.
+  - neither: no TLS; only `ws://` connects.
+- With both on, `native-tls` is used, so that a dependency turning `rustls` on does not change what an
+  application already does. To use rustls, turn the default off on every ocpp-rs crate that has it:
+
+  ```toml
+  mobilityhub-ocpp-transport = { version = "1.1", default-features = false, features = ["rustls"] }
+  ```
+
+- Integration tests of `wss://` against a local TLS server, and a CI job that builds and tests the
+  rustls-only client and the client with no TLS.
+
+### The rustls backend is stricter
+
+Moving from the default to `rustls` can cut a charge point off from its CSMS. Check the server first.
 
 - TLS 1.2 and 1.3 only.
 - ECDHE key exchange only (X25519, secp256r1, secp384r1), with AEAD cipher suites only (AES-GCM,
@@ -70,39 +93,35 @@ The public API of `ocpp-cp` names none of them.
 - Signatures must be RSA (keys of 2048 to 8192 bits), ECDSA on P-256 or P-384, or Ed25519, with a SHA-2
   hash where one applies: no SHA-1 and no P-521.
 - The server must send its intermediate certificates; none are fetched.
-- Roots still come from the operating system's store. If `SSL_CERT_FILE` or `SSL_CERT_DIR` is set, only
-  the certificates they name are trusted, on every platform. A connect that finds no usable root fails.
-- OpenSSL's configuration no longer applies. A charge point that trusted a CSMS certificate only through
-  it has to install the certificate in the system store.
+- Roots come from the operating system's store. If `SSL_CERT_FILE` or `SSL_CERT_DIR` is set, only the
+  certificates they name are trusted, on every platform. A connect that finds no usable root fails.
+- OpenSSL's configuration does not apply.
 - A refused certificate and other failures rustls reports are `TransportError::TlsError`, with rustls's
   messages.
-- No system TLS library is needed to build or run. Building `ring` needs a C compiler.
+- Building `ring` needs a C compiler.
 - The client hands the `ring` provider to rustls itself: an application installs nothing, and a provider
   it did install is not used by these connections. This does turn on rustls's `ring` feature for the
   whole build. An application that also enables `aws-lc-rs` (rustls's default) then has two providers,
   and its own `ClientConfig::builder()` or `ServerConfig::builder()` calls panic unless it first calls
   `CryptoProvider::install_default`.
 
-#### OCPP 1.6J security whitepaper
+### OCPP 1.6J security whitepaper
 
 Checked against [the copy in this repository](docs/ocpp/v16/ocpp-1.6-security-whitepaper-edition-2.pdf).
 This is not a statement of conformance with any security profile, and nothing was checked against OCPP
 2.0.1.
 
-- It lets a Charge Point support either the two `TLS_ECDHE_ECDSA_WITH_AES_*_GCM` suites or the two
-  `TLS_RSA_WITH_AES_*_GCM` suites (A00.FR.318, A00.FR.422). This client offers the ECDHE pair and none of
-  the `TLS_RSA` suites.
 - It puts the Central System's name in the certificate's commonName (A00.FR.510) and advises against a
-  subjectAltName. **A certificate made that way is refused**: add the name to the subjectAltName.
-
-### Added
-
-- An integration test of `ocpp-transport` that connects over `wss://` to a local TLS server, and checks
-  that an untrusted certificate and a name in the commonName alone are refused.
+  subjectAltName. **The `rustls` backend refuses a certificate made that way.** With the default backend
+  on Linux, OpenSSL reads the commonName when there is no subjectAltName.
+- It lets a Charge Point support either the two `TLS_ECDHE_ECDSA_WITH_AES_*_GCM` suites or the two
+  `TLS_RSA_WITH_AES_*_GCM` suites (A00.FR.318, A00.FR.422). The `rustls` backend offers the ECDHE pair
+  and none of the `TLS_RSA` suites.
 
 ### Changed
 
-- The demo Docker image and the development setup no longer need the OpenSSL packages.
+- The demo Docker image is built without a TLS backend (the demo CSMS speaks plain `ws://`) and no
+  longer needs the OpenSSL packages.
 - OCPP 2.1, which the 1.0.0 notes expected in 1.1, is not in this release.
 
 ## [1.0.1] - 2026-12-05

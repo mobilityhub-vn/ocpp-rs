@@ -92,7 +92,9 @@ impl From<tungstenite::Error> for TransportError {
                 message: msg.to_string(),
             },
             // rustls reports a failed handshake, a refused certificate
-            // included, as an I/O error that wraps its own error.
+            // included, as an I/O error that wraps its own error. (native-tls
+            // reports `Error::Tls`, below.)
+            #[cfg(feature = "rustls")]
             tungstenite::Error::Io(io_err)
                 if io_err
                     .get_ref()

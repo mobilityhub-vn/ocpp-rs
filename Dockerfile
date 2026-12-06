@@ -12,7 +12,8 @@ FROM rust:1.88-slim AS builder
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
-RUN cargo build --release --locked -p mobilityhub-ocpp-transport --example csms
+# The demo CSMS speaks plain ws://, so it is built without a TLS backend.
+RUN cargo build --release --locked -p mobilityhub-ocpp-transport --example csms --no-default-features
 
 FROM debian:bookworm-slim AS runtime
 

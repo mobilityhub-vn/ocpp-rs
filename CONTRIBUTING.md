@@ -22,8 +22,9 @@ drivers are out of scope.
 
 ## Development setup
 
-You need a Rust toolchain at least 1.88 (the minimum supported Rust version, MSRV) and a C compiler,
-which the `ring` crate (the TLS cryptography) builds with. No system TLS library is needed.
+You need a Rust toolchain at least 1.88 (the minimum supported Rust version, MSRV) and, on Linux, the
+OpenSSL development files because the default TLS backend is `native-tls` (`pkg-config` and `libssl-dev`
+on Debian and Ubuntu). The `rustls` feature needs a C compiler instead, which the `ring` crate builds with.
 
 ```sh
 git clone https://github.com/mobilityhub-vn/ocpp-rs
